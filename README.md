@@ -1105,6 +1105,15 @@ alimentato fra un frame e l'altro: sulla Waveshare ESP32 Driver V3 lo schema
 mostra una rete `EPD_3.3V` che sembra commutata da IO4, e il firmware non la
 pilota.
 
+**Il grigio residuo del nero→bianco** e la durata del refresh pieno li misura
+[`examples/097c/partial_refresh`](examples/097c/partial_refresh/partial_refresh.ino),
+a SPI diretta e senza questo driver: lettura dei registri dal pin dati (compresa
+la waveform di fabbrica con `0x33`), frame rate per gruppo, varianti del partial
+confrontate banda per banda (tensione del bianco, impulsi, attivazione alternata,
+scuotimento, ritocco dei bianchi fermi) e refresh pieni ricavati dalla fabbrica o
+scritti da zero. Fasi numerate sul vetro e nel log; fonti e stime in
+[`docs/fonti_esterne.md`](docs/fonti_esterne.md) §8.
+
 ### `drawPixel(x, y, GxEPD_YELLOW)` finisce sul rosso, ed è corretto
 
 Nel sorgente di `GxEPD2_3C.h` la funzione `drawPixel` ha questa condizione:

@@ -14,3 +14,5 @@ Icon
 .Trashes
 .VolumeIcon.icns
 .com.apple.timemachine.donotpresent
+# Copie locali di fonti senza licenza: schede in docs/fonti_esterne.md §8
+docs/waveform/_locale/

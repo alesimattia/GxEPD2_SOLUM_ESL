@@ -1,4 +1,4 @@
-# Fonti esterne — board Waveshare, pratiche FCC, firmware OpenEPaperLink
+# Fonti esterne — board Waveshare, pratiche FCC, firmware OpenEPaperLink, waveform
 
 Materiale raccolto fuori dai datasheet, con le deduzioni che ne seguono e le prove che
 suggerisce. Le fonti primarie sono archiviate in questa cartella: quanto segue serve a sapere
@@ -428,3 +428,129 @@ l'unico riferimento utile resta Good Display 10.2".
    del controller e la EEPROM può dire in chiaro waveform e dati del vetro.
 5. **Etichetta `YMS...` sul retro del vetro** del pannello del progetto: identifica il vetro
    indipendentemente dal codice ESL.
+
+
+## 8. Waveform: partial senza grigio e refresh pieno più veloce
+
+Fonti analizzate per il grigio residuo del partial nero→bianco e per la durata del refresh pieno
+della 9.7". Il prodotto è l'esempio
+[`examples/097c/partial_refresh`](../examples/097c/partial_refresh/partial_refresh.ino): le stime
+qui sotto restano tali finchè il suo log non le misura sul vetro. I numeri di fase citati sono
+quelli dello sketch.
+
+### 8.1 Archivio
+
+| Percorso | Fonte | Commit | Licenza |
+|---|---|---|---|
+| [`waveform/epaper-lut-research/`](waveform/epaper-lut-research/) | <https://github.com/jonasniesner/epaper-lut-research>: docs, ricette, tabelle decodificate, `charge.py`, `timing.py`, `lint.py`, `recipe.py` (esclusi GIF, foto, `.bin`) | `af89926e44ad` | codice MIT, docs CC BY 4.0, tabelle CC BY-SA 4.0 |
+| [`waveform/papyrix-reader/ssd1677-driver.md`](waveform/papyrix-reader/ssd1677-driver.md) | <https://github.com/bigbag/papyrix-reader> | `b78938f825a5` | MIT |
+| `waveform/_locale/` (fuori da git) | LUT-playground, OpenEPaperLink `Tag_FW_ZBS243`, build EL097R2CRN di atc1441 | vedi §8.2 | nessuna: solo schede qui |
+
+Articoli open access (CC BY 4.0), citati per DOI: MDPI e Europe PMC rifiutano lo scaricamento
+automatico, i PDF vanno salvati a mano.
+
+| Articolo | DOI | Cosa se ne ricava |
+|---|---|---|
+| Zhang et al. 2022, *A Fast-Response Driving Waveform Design Based on High-Frequency Voltage for Three-Color EPDs*, Micromachines 13:59 | [10.3390/mi13010059](https://doi.org/10.3390/mi13010059), PMC8777687 | onda quadra a 50 Hz per 660 ms porta ogni stato iniziale allo stesso grigio; poi 500 ms di B/N; bianco 2,53 → 1,32 s, 2 lampeggi invece di 9 |
+| Zeng et al. 2021, *Design of Driving Waveform for Shortening Red Particles Response Time in Three-Color EPDs*, Micromachines 12:578 | [10.3390/mi12050578](https://doi.org/10.3390/mi12050578), PMC8161037 | il rosso domina il tempo: fase del rosso 5000 ms, risposta 6,71 → 2,31 s; attivazione 650 ms |
+| Yang et al. 2025, *A New Waveform to Solve the Ghosting of BWR EPD*, Micromachines 16:420 | [10.3390/mi16040420](https://doi.org/10.3390/mi16040420), PMC12029558 | nero e rosso positivi si muovono insieme; scuotimento lento a 50 Hz e veloce a 100 Hz con pause a 0 V: fantasmi sotto ΔE 0,5 (forma lenta, ~2200 frame) |
+| Zhang et al. 2021, *Design of Driving Waveform for Shortening Response Time of Black Particles and White Particles in Three-Color EPDs*, Micromachines 12:1306 | [10.3390/mi12111306](https://doi.org/10.3390/mi12111306), PMC8622660 | attivazione a ±5 V, 30 ms × 30: nero 1,21 s, bianco 1,32 s (±5 V qui non esiste: VSL scende al massimo a −9 V) |
+| Wang et al. 2022, *Red Ghost Image Elimination Method Based on Driving Waveform Design in Three-Color EPDs*, Micromachines 13:275 | [10.3390/mi13020275](https://doi.org/10.3390/mi13020275), PMC8875704 | un grigio rosato è rosso rimasto in alto: cancellazione a bassa tensione negativa prima di quella piena |
+| Shen et al. 2018, *Improving Electrophoretic Particle Motion Control … by Eliminating the Fringing Effect*, Micromachines 9:143 | [10.3390/mi9040143](https://doi.org/10.3390/mi9040143), PMC6187556 | l'alone sui bordi viene dal campo laterale fra pixel pilotati e fermi: pilotare insieme le zone vicine |
+
+Altri riferimenti, solo link: brevetti E Ink [US12718778B2](https://patents.google.com/patent/US12718778B2/en)
+(fantasma sui bordi del partial, ritocco dei pixel fermi vicini) e
+[US12688839B2](https://patents.google.com/patent/US12688839B2/en) (scuotimento a più frequenze con
+pause), Philips [US7623113B2](https://patents.google.com/patent/US7623113B2/en) (a 0 °C la
+waveform si allunga di ~2,5×, come i 24,0 → 59,1 s misurati qui).
+
+### 8.2 Schede delle fonti senza licenza
+
+**nlimper/LUT-playground** (commit `7562b7d08516`, SSD1619A 2.9" BWR). `EPDraw::readData()` legge i
+registri dal pin MOSI messo in ingresso, con SCK in bit-bang; `readLUT()` forza la temperatura
+(`0x18 = 0x48`, `0x1A`), carica la waveform OTP nel registro con `0x22 = 0xB1` e la rilegge con
+`0x33` (76 byte); `displayWithProgress()` riscrive la LUT con `0x32` e la fa girare con
+`0x22 = 0xC7`, senza load. L'interfaccia permette di far girare un gruppo da solo ("solo"). La
+`quickwaveform`, decodificata: 535 frame a ~110 Hz (~5 s), lampeggio lento (VSH1 18 / VSL 18 × 3),
+scuotimento 2+2 × 6, SET (nero VSH1 12, bianco VSL 16, × 3), rosso formato alternando VSH2 4 e
+VSL 4 × 5; **carica molto sbilanciata** (nero +3540, bianco −1320 V·frame): utile come struttura,
+non da copiare.
+
+**OpenEPaperLink `Tag_FW_ZBS243`** (commit `5c7c1b10b8d1`): `zbs243_shared/board/ssd-var.c`,
+`lut.h`, `inc_epd_lowlevel.c`. Lettura: CS basso per tutta la transazione, comando con D/C basso,
+poi MOSI in ingresso e D/C alto, campione con SCK alto, nessun byte dummy. `selectLUT()` legge
+128 byte con `0x33`, ricava la lunghezza dai byte finali ripetuti (7 o 10 gruppi), poi
+`lutGroupDisable()`, `lutGroupSpeedup()` (fasi a 1 + tp/k) e `lutGroupRepeatReduce()`, riscrive
+solo i primi `10 × gruppi` byte e disegna con `0x22 = 0xCF`/`0xC7`. Ruoli dei gruppi delle
+waveform SOLUM BWR: 0 NEGATIVE, 1 FASTBLINK, 2 SLOWBLINK, 3 SET, 4 IMPROVE_SHARPNESS,
+5 IMPROVE_REDS, 6-9 inutilizzati. `FAST_NO_REDS` lascia solo SET a fasi dimezzate; `NO_REPEATS`
+toglie NEGATIVE e FASTBLINK, azzera le ripetizioni di SLOWBLINK e dimezza SET, SHARPNESS e REDS.
+Nello slideshow con LUT accorciate il firmware forza un refresh pieno ogni 15 immagini. Il
+firmware nRF52811 per la 9.7" (`SOLUM_M3_BWR_97`) non usa nessuna LUT custom.
+
+**atc1441/ATC_RTL_BLE_OEPL, build `ATC_RTL_BLE_OEPL_8762ESL_97`** (commit `721304175d67`,
+`README_EL097R2CRN.md`, `src/epd.c`): firmware OEPL per **questo stesso vetro** (EL097R2CRN su
+RTL8762ESL). Init di fabbrica ricostruito (`46/47 F7`, `0C AE C7 C3 C0 80`, `01 9F 02 00`,
+`11 02`, `3C 01`, `18 80`, `22 F7`), refresh pieno ~24 s su un secondo esemplare, solo waveform di
+fabbrica; il pin dati del tag è chiamato "MOSI / SDIO", cioè bidirezionale, e c'è un `EPD_PWR` che
+alimenta il pannello.
+
+**andelf, ESL BWR 10,2" con SSD1677** (<https://andelf.github.io/blog/2023/12/17/10-2-inch-3-color-esl/>):
+partial B/N a una fase, 15 frame VSL / 15 VSH1, "circa 1 s", senza lampeggi, ma partendo da uno
+schermo bianco pulito; tensioni scritte in init (`0x04 = 41 A8 32`, `0x2C = 44`), `0x37` con il
+ping-pong acceso. Avverte che le LUT custom "non sono adatte ai BWR" e di avere **diversi pannelli
+con fantasma permanente** per LUT sbagliate.
+
+### 8.3 Cosa se ne ricava
+
+**La lettura dei registri non è mai stata provata sul pin giusto.** Il datasheet SSD1677 (§6.1.2,
+Figure 6-2; Table 6-1 nota 2) documenta la lettura a 4 fili sul pin SDA, che è anche l'ingresso
+dati; sulla Waveshare V3 è GPIO14. `panel_diagnostic` leggeva da GPIO12, il MISO fittizio, e il
+suo log riporta `0x2F = 0x00`, `0x2E` tutti zeri e `0x1B = 0x0000`. Sull'SSD1677 la lettura dal
+pin dati è confermata da terzi per `0x2E` (Free-Ink/freeink-sdk, `Ssd1677Driver.cpp`) e `0x1B`
+(tsl0922/EPD-nRF5); `0x33` è confermato su SSD1619A, su un 10 gruppi e su controller SOLUM, mai
+sull'SSD1677. Il controller pilota SDA dal primo clock dopo il comando: MOSI va in ingresso prima
+che D/C salga. Fasi 1.1-1.4.
+
+**La waveform di fabbrica gira dal registro.** Nel log di `panel_diagnostic` la sequenza
+GDEH075Z90 (`0xB1` in init, poi `0xC7`) misura 24003 ms contro 24011 di `0xF7`, con nero pieno e
+rosso saturo: la base della replica (fase 3.1) è già verificata. Se `0x33` risponde, il pieno si
+accorcia modificando la waveform letta (fasi 3.2-3.5); senza, restano le waveform scritte da zero
+(3.6, 3.7).
+
+**Leve sul refresh pieno.** Frame rate per gruppo da 25 a 125 Hz (codici della Table 6-7
+dell'SSD1683; ordine dei nibble ignoto, lo misura la fase 1.6): la fabbrica a 100 Hz durerebbe
+~12 s, a 125 Hz ~9,6 s. epaper-lut-research misura −8 % di croma a velocità doppia su un BWRY e
+da 22,3 a 16,2 s togliendo lo scuotimento su uno Spectra 6. I produttori, sui loro BWR, ottengono
+dal banco caldo al più il 30-40 % (16 → 11, 22 → 16 s); qui il banco a 40-70 °C dà ~1 s.
+
+**Il grigio residuo.** Si escludono già la dose (fino a 3,2 s di drive), VSH1 9-15 V, il VCOM e
+il multiciclo; restano da provare l'attivazione alternata a frame singolo (fase 2.3), il bianco
+a impulsi con pause (2.2), lo scuotimento a due frequenze con pause a 0 V (2.4), VSL ridotto (2.1)
+e il ritocco dei bianchi fermi (2.4). Lo sketch separa grigio d'area, alone sui bordi, dipendenza
+dalla storia e colore del grigio (neutro = storia del pixel, rosato = rosso rimasto in alto).
+
+**Cosa fanno i produttori sui loro BWR.** Il B/N veloce viene sempre dall'OTP (banco caldo o
+Mode 2), solo su contenuto B/N, in 1,3-2,9 s, con un refresh pieno ogni ~5 aggiornamenti e almeno
+uno al giorno: GDEY042Z98 1,46 s (misurato da GxEPD2), GDEY029Z95 1,5 s, GDEY0579Z93 1,3 s,
+GDEY075Z08 1,5 s, GDEM133Z91 (13,3" SSD1677 BWR) 2,6 s, Waveshare 13,3" (B) 2,9 s. Su questo vetro
+il Mode 2 dell'OTP è vuoto, quindi resta la waveform scritta dall'MCU.
+
+**Senza mai stampare il rosso, durate stimate** a temperatura ambiente:
+
+| Refresh | Oggi | Stima | Fase |
+|---|---|---|---|
+| partial dei soli pixel cambiati | 0,64 s, con grigio | ~1,3 s (1,0-2,0) | 2.3, 2.8 |
+| pieno B/N scritto da zero | non esiste | ~1,5-3 s | 3.7 |
+| pieno B/N dalla fabbrica (solo pilotaggio) | non esiste | ~1,2-5 s, ignota senza `0x33` | 3.5 |
+| pieno di fabbrica | 24 s | 24 s, ~12 s a 100 Hz | 3.3 |
+
+Con un frame ogni 5 minuti la media sarebbe ~3,2 s con un pieno di fabbrica all'ora, ~1,3-1,5 s se
+il pieno B/N risulta pulito e quello di fabbrica basta una volta al giorno. Il pigmento rosso resta
+nel film e si muove col nero: un pieno di fabbrica periodico serve comunque. Al freddo tutto si
+allunga di ~2,5× a 0 °C.
+
+**Rischi.** Una waveform con carica sbilanciata può lasciare un fantasma permanente (andelf, TRMNL,
+Waveshare). Lo sketch rifiuta prima dell'upload le waveform con VSH2 nel partial, tensioni oltre i
+POR, coppia di transizioni sbilanciata oltre un frame a 15 V, LUT3 sbilanciata o una LUT piena che
+peggiora la carica della fabbrica; non manda mai i comandi che programmano l'OTP.
