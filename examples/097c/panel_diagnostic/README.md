@@ -77,7 +77,7 @@ python3 ../../../tools/registra_run.py /dev/cu.usbmodemXXXX -o .
 
 Il log finisce in `panel_diagnostic_<AAAAMMGG-hhmmss>.txt` nella cartella indicata da `-o`. Senza
 la porta come argomento lo script elenca quelle disponibili, Ctrl-C chiude il file. Usa solo la
-libreria standard ma gira su macOS, perchè si appoggia a `termios` e a `stty -f`.
+libreria standard ma gira su macOS, perchè si appoggia a `termios`.
 
 ## Le sonde
 

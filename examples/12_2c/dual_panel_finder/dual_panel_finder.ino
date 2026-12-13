@@ -73,12 +73,13 @@
 // fa una domanda, e la risposta vale come avanzamento.
 //
 // COSTO. Il numero fra parentesi nel menu è quanti refresh una sonda spende.
-// Le sei sonde elettriche non ne spendono nessuno, ed è da quelle che conviene
+// Le sette sonde elettriche non ne spendono nessuno, ed è da quelle che conviene
 // partire sulla coda che non risponde.
 //
 // Hardware: Waveshare E-Paper ESP32 Driver Board V3 (CS 15, DC 27, RST 26,
-// BUSY 25, SCK 13, MOSI 14, MISO 12 fittizio; secondo connettore CS 32,
-// BUSY 22 con pull-down interno). Lo switch n.1 sceglie la resistenza di sense
+// BUSY 25, SCK 13, MOSI 14, MISO 12 fittizio: le letture escono da SDA,
+// cioè da GPIO14 in ingresso; secondo connettore CS 32, BUSY 22 con pull-down
+// interno). Lo switch n.1 sceglie la resistenza di sense
 // del booster, e lo schematico e il wiki della board si contraddicono su quale
 // posizione sia quale: decide la serigrafia.
 //
@@ -92,6 +93,7 @@
 #include "ProbesElettriche.h"
 #include "ProbesFrame.h"
 #include "ProbesWaveform.h"
+#include "ProbesLettura.h"
 #include "ProbesDriver.h"
 
 /**
@@ -121,10 +123,11 @@ static void aggiornaGeometria()
 // ---------------------------------------------------------------------------
 // TABELLA DELLE SONDE
 //
-// L'ordine è quello canonico, e non è cosmetico. Prima le sei sonde che non
+// L'ordine è quello canonico, e non è cosmetico. Prima le sette sonde che non
 // spendono un refresh, perchè sulla coda che non risponde sono le sole che
-// dicano qualcosa. Poi le due che riguardano il PANNELLO INTERO — se i 768 px
-// fossero raggiungibili da una coda sola, tutto il resto cambierebbe — e subito
+// dicano qualcosa; l'ultima, W, legge registri e waveform dell'OTP. Poi le due
+// che riguardano il PANNELLO INTERO — se i 768 px fossero raggiungibili da una
+// coda sola, tutto il resto cambierebbe — e subito
 // dopo quelle che decidono la specchiatura, che è il pezzo più fragile del
 // driver. Poi i frame, con le sonde che nomineranno un colore dopo quella che
 // misura la polarità.
@@ -139,7 +142,8 @@ static constexpr Sonda SONDE[] =
   { '3', S_CLOCK,     SCH_COUNT,     "costo del push ai tre clock",         0, P_BANCO | P_INIT,              sweepPushClocks },
   { '4', S_IMPRONTA,  SCH_COUNT,     "impronta della coda, e confronto",    0, P_BANCO,                       probeImprontaCoda },
   { '5', S_TREFILI,   SCH_COUNT,     "SPI a 3 fili (inconcludente, BS1 a GND)", 0, P_BANCO,                   probeTreFili },
-  { '6', S_RESET,     SCH_COUNT,     "reset a ritentativi",                 0, P_BANCO,                       probeResetRitentativi },
+  { '6', S_RESET,     SCH_COUNT,     "reset a durate crescenti",            0, P_BANCO,                       probeResetRitentativi },
+  { 'W', S_LETTURA,   SCH_COUNT,     "registri e waveform OTP da SDA",      0, P_BANCO,                       probeWaveformRead },
   { 'b', S_SLAVE,     SCH_SLAVE,     "secondo controller a opcode|0x80",    1, P_BANCO | P_INIT | P_FFC2,    probeSlaveByOpcodeOffset },
   { '0', S_DIE,       SCH_COUNT,     "identita' del die: MUX fuori spec",   2, P_BANCO | P_INIT,              probeIdentitaDie },
   { 'j', S_TB,        SCH_COUNT,     "TB = 1, reverse scan gate",           1, P_BANCO | P_INIT,              probeTBReverse },
@@ -152,10 +156,10 @@ static constexpr Sonda SONDE[] =
   { 'l', S_LUT,       SCH_LUT,       "LUT via 0x32 piu' le tensioni",       2, P_BANCO | P_INIT | P_POLARITA, probePartialLut },
   { 'y', S_LIVELLI,   SCH_LIVELLI,   "quarto colore, livelli di sorgente",  2, P_BANCO | P_INIT,              probeFourthColorLevels },
   { 'q', S_SEQ22,     SCH_COUNT,     "bitmask degli stadi di 0x22",         2, P_BANCO | P_INIT | P_POLARITA, probeSeq22 },
-  { 'm', S_MUX,       SCH_COUNT,     "sweep del MUX (elettrico)",           0, P_BANCO,                       sweepMuxTiming },
+  { 'm', S_MUX,       SCH_COUNT,     "MUX: vivo dopo la scrittura (elettr.)", 0, P_BANCO,                       sweepMuxTiming },
   { 'g', S_TEMP,      SCH_TEMP,      "banchi di waveform per temperatura",  4, P_BANCO | P_INIT | P_POLARITA, probeTemperatureBanks },
   { 'o', S_PINGPONG,  SCH_PINGPONG,  "RAM ping-pong 0x37 in Mode 2",        1, P_BANCO | P_INIT | P_POLARITA, probePingPong },
-  { 'u', S_SLEEP,     SCH_SLEEP,     "deep sleep",                          3, P_BANCO | P_INIT,              probeDeepSleep },
+  { 'u', S_SLEEP,     SCH_SLEEP,     "deep sleep",                          1, P_BANCO | P_INIT,              probeDeepSleep },
   { 'r', S_DRIVER,    SCH_DRIVER,    "fase driver",                         1, P_BANCO,                       runDriverPhase },
 };
 static const uint8_t SONDE_N = sizeof(SONDE) / sizeof(SONDE[0]);
@@ -201,7 +205,7 @@ static int refreshPrevisti()
  * serve a lasciare traccia di ogni salto, così il file di log spiega da sè
  * perchè un run è più corto di un altro.
  */
-static bool sondaAttiva(uint16_t bit, const char* nome)
+static bool sondaAttiva(uint32_t bit, const char* nome)
 {
   if (cfg.sonde & bit) return true;
   Serial.printf("\n-- %s: non selezionata nel menu, saltata\n", nome);
@@ -510,6 +514,8 @@ static void eseguiSonda(const Sonda& s)
   s.esegui();
   iniziaSonda(SCH_COUNT);
   sondaAttivaTasto = '-';
+  // lo sweep delle candidate lanciato da sè soddisfa il prerequisito della sonda 7
+  if (s.bit == S_CANDIDATE) candidateFatto = true;
 }
 
 /**
@@ -550,6 +556,17 @@ static void derivaPartial()
   {
     const FrameOsservato& f = registroFrame[i];
     if (f.domanda != D_DIPINTO || f.risposta < 0) continue;
+    /**
+     * Contano solo le passate che provano una leva del partial: area,
+     * differenziale, LUT, ping-pong e gli stadi di 0x22 della sonda q, che non
+     * ha una schermata propria (SCH_COUNT). I refresh pieni delle sonde della
+     * temperatura e del deep sleep fanno la stessa domanda ma non dicono
+     * niente del partial.
+     */
+    const bool levaPartial = (f.sonda == SCH_AREA) || (f.sonda == SCH_DIFF_DEEP)
+                          || (f.sonda == SCH_LUT) || (f.sonda == SCH_PINGPONG)
+                          || (f.sonda == SCH_COUNT);
+    if (!levaPartial) continue;
     qualcunaRisposta = true;
     if (f.risposta == 0 && f.ms > 0 && refreshMs > 0 && f.ms < refreshMs / 2)
     {
@@ -714,14 +731,36 @@ static void printSchedaDriver()
   if (sleepParamOk)
   {
     snprintf(v, sizeof(v), "0x10 = 0x%02X%s", sleepParamOk,
-             sleepIgnoresCmd ? ", dorme davvero" : ", esegue ancora");
+             sleepIgnoresCmd ? ", dorme davvero" : ", prova lunga non fatta o fallita");
     drvLine("hibernate", v, nullptr);
-    if ((sleepParamOk & 0x03) == 0x01)
+    if (sleepDorme[0] == 1)
       drvLine("famiglia del controller",
-              "0x10 A[1:0]=01 esiste solo dal SSD1683", nullptr);
+              "0x10 = 0x01 addormenta: Mode 1 del SSD1683", nullptr);
   }
-  drvLine("_initial_write al risveglio",
-          "necessario: il deep sleep non ritiene la RAM", nullptr);
+  /**
+   * La ritenzione è misurata dalla sonda u (testo noto riletto da SDA dopo il
+   * risveglio), non dedotta dal datasheet: la riga dice cosa vale per il
+   * parametro scelto, e nomina un altro parametro se è lui a ritenere la RAM.
+   */
+  {
+    int8_t ram = -1;
+    for (uint8_t k = 0; k < SLEEP_PARAMS_N; ++k)
+      if (SLEEP_PARAMS[k] == sleepParamOk) ram = sleepRam[k];
+    if (!sleepParamOk || ram < 0)
+      drvLine("_initial_write al risveglio", "non misurato: sonda u", nullptr);
+    else
+    {
+      snprintf(v, sizeof(v), ram ? "non necessario: 0x10 = 0x%02X ritiene la RAM"
+                                 : "necessario: 0x10 = 0x%02X perde la RAM", sleepParamOk);
+      drvLine("_initial_write al risveglio", v, nullptr);
+    }
+    for (uint8_t k = 0; k < SLEEP_PARAMS_N; ++k)
+      if (sleepRam[k] == 1 && SLEEP_PARAMS[k] != sleepParamOk)
+      {
+        snprintf(v, sizeof(v), "0x10 = 0x%02X dorme e ritiene la RAM", SLEEP_PARAMS[k]);
+        drvLine("hibernate, alternativa", v, nullptr);
+      }
+  }
 
   // ---- bus ----
   {
@@ -731,31 +770,49 @@ static void printSchedaDriver()
   }
 }
 
+/**
+ * Una cella della tabella delle impronte: "non presa" se la coda non è stata
+ * misurata, il livello per le righe del BUSY a riposo, altrimenti la durata o il
+ * testo dell'esito negativo, così "mai salito" e "non misurato" restano distinti.
+ */
+static void cellaImpronta(bool presa, int32_t v, bool livello)
+{
+  char buf[16];
+  const char* neg = testoEsitoNegativo(v);
+  if (!presa)           snprintf(buf, sizeof(buf), "non presa");
+  else if (livello)     snprintf(buf, sizeof(buf), "%ld", (long)v);
+  else if (neg)         snprintf(buf, sizeof(buf), "%s", neg);
+  else                  snprintf(buf, sizeof(buf), "%ld", (long)v);
+  Serial.printf(" %12s", buf);
+}
+
 /** Il confronto fra le due code: la diagnosi non sta in un valore ma qui. */
 static void printImpronte()
 {
   if (!impronte[TAIL_LUNGA].presa && !impronte[TAIL_CORTA].presa) return;
   Serial.println(F("\n-- impronta delle due code --"));
-  Serial.println(F("                         LUNGA      CORTA"));
+  Serial.println(F("                                LUNGA        CORTA"));
   const ImprontaCoda& a = impronte[TAIL_LUNGA];
   const ImprontaCoda& b = impronte[TAIL_CORTA];
-  #define RIGA(et, campo, fmt) \
-    Serial.printf("  %-22s " fmt "  " fmt "\n", et, \
-                  a.presa ? a.campo : -1, b.presa ? b.campo : -1)
-  RIGA("BUSY a riposo",        busyRiposo,     "%9d");
-  RIGA("BUSY col pull-down",   busyPullDown,   "%9d");
-  RIGA("BUSY col pull-up",     busyPullUp,     "%9d");
-  RIGA("SWRESET, ms",          swresetMs,      "%9ld");
-  RIGA("pattern 0x47, ms",     pattern47Ms,    "%9ld");
-  RIGA("pattern 0x46, ms",     pattern46Ms,    "%9ld");
-  RIGA("power on 0xC0, ms",    powerOnMs,      "%9ld");
-  RIGA("HV Ready 0x14, ms",    hvMs,           "%9ld");
-  RIGA("VCI 0x15, ms",         vciMs,          "%9ld");
-  RIGA("CRC 0x34, ms",         crcMs,          "%9ld");
+  #define RIGA(et, campo, livello) \
+    do { Serial.printf("  %-22s", et); \
+         cellaImpronta(a.presa, (int32_t)a.campo, livello); \
+         cellaImpronta(b.presa, (int32_t)b.campo, livello); \
+         Serial.println(); } while (0)
+  RIGA("BUSY a riposo",        busyRiposo,   true);
+  RIGA("BUSY col pull-down",   busyPullDown, true);
+  RIGA("BUSY col pull-up",     busyPullUp,   true);
+  RIGA("SWRESET, ms",          swresetMs,    false);
+  RIGA("pattern 0x47, ms",     pattern47Ms,  false);
+  RIGA("pattern 0x46, ms",     pattern46Ms,  false);
+  RIGA("power on 0xC0, ms",    powerOnMs,    false);
+  RIGA("HV Ready 0x14, ms",    hvMs,         false);
+  RIGA("VCI 0x15, ms",         vciMs,        false);
+  RIGA("CRC 0x34, ms",         crcMs,        false);
   #undef RIGA
   Serial.println(F("  -> BUSY fermo su tutto: senza oscillatore (slave in cascade senza clock del"));
   Serial.println(F("     master), senza abilitazione o chip muto; risponde ai comandi ma HV al"));
-  Serial.println(F("     massimo: rail di pilotaggio mancanti. -1 = non misurato (sola logica)"));
+  Serial.println(F("     massimo: rail di pilotaggio mancanti. \"non misurato\" = sola logica"));
 }
 
 static void printRiepilogo()
@@ -862,9 +919,10 @@ static int8_t guidedDriverStep(bool cascade, bool bothBands)
 
 /**
  * Fase 1: sola coda lunga in J1. Le sonde elettriche misurano il riferimento che
- * funziona, e la fase driver verifica che la banda bassa (righe 384..767) esca
- * dritta. La sonda 5 non si esegue: con BS1 a GND via R11 il chip resta a 4 fili
- * e il suo esito non decide niente.
+ * funziona, la sonda W ne legge registri e waveform dell'OTP, e la fase driver
+ * verifica che la banda bassa (righe 384..767) esca dritta. La sonda 5 non si
+ * esegue: con BS1 a GND via R11 il chip resta a 4 fili e il suo esito non
+ * decide niente.
  */
 static void guidedPhaseJ1Only()
 {
@@ -874,15 +932,18 @@ static void guidedPhaseJ1Only()
   eseguiSondaPerTasto('1');
   eseguiSondaPerTasto('2');
   eseguiSondaPerTasto('6');
+  eseguiSondaPerTasto('W');
   guidedDriverStep(false, false);
 }
 
 /**
- * Fase 2: coda corta sulla breakout, sola logica. Impronta, candidate e reset
- * sul secondo connettore senza mai un 0x22 con bit analogici, poi la domanda
- * guidata su uno strap debole e il criterio "il BUSY sale dopo SWRESET sul CS
- * dello slave", ripetuto a ogni cambio di strap finchè risponde o l'operatore
- * rinuncia. Un esito nullo non conclude: si passa al ponte.
+ * Fase 2: coda corta sulla breakout, sola logica. Impronta, candidate, reset e
+ * lettura dei registri (sonda W: un testo noto riletto da SDA prova un chip vivo
+ * anche con il BUSY aperto) sul secondo connettore senza mai un 0x22 con bit
+ * analogici, poi la domanda guidata su uno strap debole e il criterio "il BUSY
+ * sale dopo SWRESET sul CS dello slave", ripetuto a ogni cambio di strap finchè
+ * risponde o l'operatore rinuncia. Un esito nullo non conclude: si passa al
+ * ponte.
  */
 static void guidedPhaseSecondLogic()
 {
@@ -899,6 +960,7 @@ static void guidedPhaseSecondLogic()
   eseguiSondaPerTasto('4');
   eseguiSondaPerTasto('1');
   eseguiSondaPerTasto('6');
+  eseguiSondaPerTasto('W');
 
   Serial.println(F("\n-- BUSY del secondo connettore, letto con i due pull --"));
   reportBusyDrive();

@@ -13,10 +13,9 @@
 > restano uno slave in **cascade** (un solo CS, opcode `| 0x80`, clock e rail dal
 > master), una piedinatura diversa con un CS o un enable proprio, o un chip
 > guasto. Il driver supporta entrambi i modelli di indirizzamento a runtime e la
-> scelta la decide la misura della fase 0 di
-> [docs/122c/cable_linking.html](docs/122c/cable_linking.html). Evidenze in
-> [docs/fonti_esterne.md §4](docs/fonti_esterne.md),
-> [docs/122c/panel_identification.md](docs/122c/panel_identification.md) e
+> scelta la decidono la mappa della scheda del tag e la fase 0 sul pannello.
+> Come scoprirlo in [docs/122c/cable_linking.md](docs/122c/cable_linking.md),
+> schema del cablaggio in [cable_linking.html](docs/122c/cable_linking.html), fonti in
 > [docs/122c/web_sources](docs/122c/web_sources/README.md), stato punto per
 > punto in [§5](#5-punti-todoverify-da-validare-al-bring-up).
 
@@ -163,8 +162,7 @@ nativamente e il 1248c sì.
 La scelta è stata giusta per lo **scheletro** e sbagliata per il **command
 set**: il pannello è a controller SSD16xx, quindi il 1248c resta il modello
 della struttura a `ScreenPart` mentre le sequenze di init, power e refresh
-vanno prese dal 9.7". Il perchè in
-[docs/122c/panel_identification.md §4](docs/122c/panel_identification.md#4-controller-perchè-è-ssd16xx-e-non-uc8179):
+vanno prese dal 9.7". Il perchè:
 l'SSD1677 ha 960 source × 680 gate, e con 768 gate da coprire in due chip
 nessuna spartizione sta dentro i 800×600 dell'UC8179.
 
@@ -433,8 +431,8 @@ flag BWR (no canale giallo).
 I datasheet di prodotto sono materiale marketing e **non dichiarano** nè il
 controller IC, nè come i 2 FFC si dividano i pixel, nè la sequenza di init.
 Quello che si sa lo si sa dalle etichette di fabbrica, dalle foto del teardown
-di certificazione e dalle misure di bring-up: tutto raccolto in
-[docs/122c/panel_identification.md](docs/122c/panel_identification.md).
+di certificazione e dalle misure di bring-up, riassunte nella tabella qui sotto; il collegamento della
+seconda coda in [docs/122c/cable_linking.md](docs/122c/cable_linking.md).
 
 Stato punto per punto, con il valore che il codice usa oggi:
 
@@ -443,8 +441,8 @@ Stato punto per punto, con il valore che il codice usa oggi:
 | Controller IC | sequenza SSD16xx presa dal 9.7" | **chiuso** | niente |
 | Split master/slave | slave righe 0..383, master (coda lunga) righe 384..767, `y - S.HEIGHT` al master | **chiuso** | niente |
 | Geometria per controller | `0x01` MUX da `PART_HEIGHT` = 384, finestre `0x44`/`0x45` in pixel | **chiuso** | niente |
-| Come si indirizza il secondo controller | runtime: `ADDRESSING_DUAL_CS` (default) o `ADDRESSING_CASCADE` (un CS, slave a `opcode \| 0x80`, init a una passata nuda più `0x91 = 03` e `0x21 = 00 10`) | **aperto, ed è il punto critico** | Lo decide la fase 0 di [cable_linking.html](docs/122c/cable_linking.html); nel firmware si sceglie con `SECOND_CONTROLLER_CASCADE` in `Layout_122c.h` |
-| Perchè la seconda coda non risponde | n/a | **aperto** | Esclusa la piedinatura standard con controller indipendente; restano slave in cascade, piedinatura diversa o enable, chip guasto, vedi [docs/fonti_esterne.md §4](docs/fonti_esterne.md) |
+| Come si indirizza il secondo controller | runtime: `ADDRESSING_DUAL_CS` (default) o `ADDRESSING_CASCADE` (un CS, slave a `opcode \| 0x80`, init a una passata nuda più `0x91 = 03` e `0x21 = 00 10`) | **aperto, ed è il punto critico** | Lo decidono la mappa del tag e la fase 0 di [cable_linking.md](docs/122c/cable_linking.md); nel firmware si sceglie con `SECOND_CONTROLLER_CASCADE` in `Layout_122c.h`, che in cascade chiama `setAddressingMode(ADDRESSING_CASCADE)` e toglie CS e BUSY dello slave |
+| Perchè la seconda coda non risponde | n/a | **aperto** | Esclusa la piedinatura standard con controller indipendente; restano slave in cascade, piedinatura diversa o enable, chip guasto, vedi [cable_linking.md](docs/122c/cable_linking.md#1-punto-di-partenza) |
 | Perchè i controller sono due, e divisi per righe | `PART_HEIGHT` = 384 | **chiuso, per conto** | L'SSD1677 ha 960 source e **680 gate**. Nativi: 9.7" = 672 gate, 11.6" = 640, 12.2" = **768**. Il 12.2" sfora il limite di un chip solo, quindi due controller sono obbligati e lo split **deve** stare sull'asse gate: su quello source un chip solo basterebbe. Non è più un'osservazione, è una derivazione |
 | Quale coda è quale banda | coda lunga = banda bassa | **chiuso** | Osservato: con la sola coda lunga l'immagine compare nella metà dal suo lato |
 | Ribaltamento della banda | data path (righe, byte, bit) con `setSlaveMirror(true, true)` di default | aperto quale combinazione serva | Provare le quattro combinazioni dallo sketch. Alternativa da valutare: entry mode `0x11` con decremento, come fa GxEPD2 sul GDEY0579Z93 |
@@ -536,67 +534,14 @@ Differenze API rispetto al 9.7":
 
 ## 8. Cablaggio hardware (Waveshare board / ESP32 Dev Board generica)
 
-> Il riferimento per il cablaggio della coda corta, con schema, misure da fare
-> prima di saldare, fasi e varianti, è la pagina
-> [docs/122c/cable_linking.html](docs/122c/cable_linking.html). Questa sezione
-> ne riassume i pin; dove le due fonti divergessero vale la pagina HTML.
+Il reverse engineering del collegamento della coda corta (incognite, misure, criteri di decisione,
+prove di conferma) sta in [docs/122c/cable_linking.md](docs/122c/cable_linking.md); lo schema grafico
+del cablaggio, con i pin della board, le varianti, le protezioni e la messa in servizio, in
+[docs/122c/cable_linking.html](docs/122c/cable_linking.html).
 
-### Concetti chiave
-
-Il pannello ha **2 cavi FFC da 21 pin**: ognuno porta a uno dei due
-controller IC (master / slave) integrati nel pannello stesso. Per
-pilotarlo da un solo ESP32 servono 9 pin GPIO totali:
-
-- 🟧 **5 condivisi** (`SCK`, `MOSI`, `DC`, `RST`, più `VCC` e `GND`):
-  un solo pin GPIO ESP32, che si dirama in parallelo verso entrambi i FFC;
-- 🟦 **2 dedicati al master** (`CS_M`, `BUSY_M`): solo verso FFC #1;
-- 🟪 **2 dedicati allo slave** (`CS_S`, `BUSY_S`): solo verso FFC #2.
-
-`MISO` non è obbligatorio per il driver ma alcuni layout lo richiedono
-per leggere temperatura / OTP del controller.
-
-### Setup A: Waveshare E-Paper ESP32 Driver Board
-
-Riferimento:
-[prodotto Waveshare](https://www.waveshare.com/e-paper-esp32-driver-board.htm) ·
-[wiki](https://www.waveshare.com/wiki/E-Paper_ESP32_Driver_Board).
-La board ha **un solo connettore FFC interno** con pinout SPI
-hardware-cablata. Il FFC interno pilota il **master**; per lo
-**slave** servono 2 GPIO liberi presi dai pin header laterali e un
-secondo connettore FFC esterno cablato a mano.
-
-| Segnale | GPIO ESP32 | Sorgente | Destinazione | Tipo |
-|---|---|---|---|---|
-| SCK | 13 | FFC interno + jumper | FFC #1 + FFC #2 | 🟧 condiviso |
-| MOSI (DIN) | 14 | FFC interno + jumper | FFC #1 + FFC #2 | 🟧 condiviso |
-| DC | 27 | FFC interno + jumper | FFC #1 + FFC #2 | 🟧 condiviso |
-| RST | 26 | FFC interno + jumper | FFC #1 + FFC #2 | 🟧 condiviso |
-| VCI / VDDIO | nessuno | EPD_3.3V (piazzola di C5/C6/C20), non il 3V3 di J3-1 | FFC #2 | 🟧 condiviso |
-| GND | nessuno | GND di J3-14 | FFC #2 | 🟧 condiviso |
-| **CS_M** | 15 | FFC interno della board | FFC #1 | 🟦 master |
-| **BUSY_M** | 25 | FFC interno della board | FFC #1 | 🟦 master |
-| **CS_S** | 32 | Pin header J3-7 | FFC #2 esterno | 🟪 slave |
-| **BUSY_S** | 22 | Pin header J4-3, pull-down interno | FFC #2 esterno | 🟪 slave |
-
-> ⚠️ **BUSY_S sta su GPIO22 e non su GPIO35** perchè i GPIO 34..39 non hanno
-> pull interni: un BUSY scollegato o lasciato aperto (come vuole la cascade)
-> si leggerebbe a caso e manderebbe ogni attesa al timeout. `CS_S` sta su
-> **GPIO32**, output-capable e non usato da nient'altro; il 33, che la netlist
-> dello schematico mette su J3-8, è un'alternativa da confermare sulla
-> serigrafia. Sono i valori del firmware (`PIN_CS_S`, `PIN_BUSY_S` in
-> `Layout_122c.h`).
->
-> ⚠️ Se i due controller sono una coppia in **cascade**, un secondo chip select
-> non serve: lo slave sta sul CS 15 del master, e al suo posto serve un ponte
-> che porti CL e i rail dal connettore master a quello slave. Nel firmware lo
-> sceglie `SECOND_CONTROLLER_CASCADE` in `Layout_122c.h`. Vedi
-> [docs/fonti_esterne.md §4](docs/fonti_esterne.md) e la variante cascade di
-> [cable_linking.html](docs/122c/cable_linking.html). Il controller non
-> coincide con nessun datasheet noto: nel pin table dell'SSD1677, usato come
-> analogia, `M/S#` è *"reserved pin, should be connected to VDDIO"* e `CL` è
-> **I/O**, *"left open in application"*.
-
-Costruttore corrispondente:
+Il costruttore con i due controller passa il pinout dalla struct uniforme della libreria (cs, dc,
+rst, busy, cs2, busy2); con `cs2` e `busy2` a -1 le scritture verso la metà slave vengono saltate,
+che è il bring-up a una sola coda:
 
 ```cpp
 #define SOLUM_PANEL_122C
@@ -606,187 +551,6 @@ Costruttore corrispondente:
 GxEPD2_3C<GxEPD2_SOLUM_DRIVER_CLASS,
           SOLUM_MAX_HEIGHT(GxEPD2_SOLUM_DRIVER_CLASS)>
     display(GxEPD2_SOLUM_DRIVER_CLASS(GxEPD2_SOLUM_Pins{
-        /*cs   */ 15,    // FFC interno della board
-        /*dc   */ 27,
-        /*rst  */ 26,
-        /*busy */ 25,
-        /*cs2  */ 32,    // FFC esterno cablato a mano, J3-7
-        /*busy2*/ 22 })); // J4-3, pull-down interno
-
-// Il bus HSPI della board (SCK 13, MISO 12, MOSI 14) lo apre lo sketch in setup(),
-// come nella sezione Installazione: GxEPD2_SOLUM::beginBus(hspi, 13, 12, 14, 15)
-// passato all'overload di init() che riceve bus e impostazioni.
+        /*cs   */ 15, /*dc   */ 27, /*rst  */ 26, /*busy */ 25,
+        /*cs2  */ 32, /*busy2*/ 22 }));   // coda corta su breakout, due CS
 ```
-
-> ⚠️ **Caveat board Waveshare.** Il connettore FFC interno è 24-pin
-> standard Waveshare; i FFC del Solum 12.2" sono 21-pin. Verifica con
-> multimetro la corrispondenza pin-a-pin prima di alimentare:
-> tipicamente serve un adattatore 24→21 pin tra la board e il FFC del
-> Solum.
-
-### Setup B: ESP32 Dev Board generica + 2 FFC breakout 0.5 mm
-
-Per chi parte da una **ESP32 Dev Board nuda** (es. ESP32-WROOM-32 DevKitC,
-NodeMCU-32S, ecc.) e **2 FFC breakout 0.5 mm a 21 pin** (reperibili su
-AliExpress / Amazon, ~5 € la coppia). Più flessibile della Waveshare board:
-pinout SPI scegliibile, FFC simmetrici (no adattatore), tutti i 9 GPIO
-accessibili sui pin header DIP.
-
-
-| Segnale | GPIO ESP32 | Cablaggio | Tipo |
-|---|---|---|---|
-| SCK | 18 (VSPI default) | jumper a entrambi i breakout | 🟧 condiviso |
-| MOSI (DIN) | 23 | jumper a entrambi i breakout | 🟧 condiviso |
-| MISO | 19 (opzionale) | jumper a entrambi i breakout | 🟧 condiviso |
-| DC | 27 | jumper a entrambi i breakout | 🟧 condiviso |
-| RST | 26 | jumper a entrambi i breakout | 🟧 condiviso |
-| 3V3 / GND | nessuno | rail breadboard a entrambi i breakout | 🟧 condiviso |
-| **CS_M** | 15 | jumper al breakout #1 | 🟦 master |
-| **BUSY_M** | 25 | jumper al breakout #1 | 🟦 master |
-| **CS_S** | 33 | jumper al breakout #2 | 🟪 slave |
-| **BUSY_S** | 22 | jumper al breakout #2, pull-down interno | 🟪 slave |
-
-Costruttore corrispondente (SPI default VSPI):
-
-```cpp
-// Bus VSPI di default: senza selectSPI() il driver usa l'oggetto SPI globale,
-// e il begin() della base lo apre sui pin standard 18/19/23.
-GxEPD2_3C<GxEPD2_SOLUM_DRIVER_CLASS,
-          SOLUM_MAX_HEIGHT(GxEPD2_SOLUM_DRIVER_CLASS)>
-    display(GxEPD2_SOLUM_DRIVER_CLASS(GxEPD2_SOLUM_Pins{
-        /*cs  */ 15, /*dc   */ 27, /*rst  */ 26, /*busy */ 25,
-        /*cs2 */ 33, /*busy2*/ 22 }));
-```
-
-> ✅ **Setup consigliato per il bring-up.** Tutti i segnali sono fisicamente
-> accessibili con sonda logica / oscilloscopio sui pin della breadboard,
-> e si possono swappare velocemente master ↔ slave scollegando 2 jumper
-> invece di rifare il PCB.
-
-### Strategia di bring-up step-by-step
-
-1. **Step 1, una sola coda cablata: fatto.** Con il costruttore single-CS
-   ```cpp
-   // cs2 e busy2 a -1: le scritture verso la metà slave vengono saltate.
-   display(GxEPD2_SOLUM_DRIVER_CLASS(GxEPD2_SOLUM_Pins{ 15, 27, 26, 25 }));
-   ```
-   una banda **960×384** si stampa correttamente: il controller risponde,
-   BUSY viene rilasciato, la geometria per controller è quella. Da qui vengono
-   le conclusioni su famiglia del controller e split.
-2. **Step 2, seconda coda: non stampa nulla.** Lo stesso cablaggio spostato
-   sull'altro FFC non produce alcun aggiornamento. Da escludere in quest'ordine:
-   - **ordine dei pin ribaltato** sulla seconda coda: le due code escono da
-     bordi opposti, se sono la stessa parte la seconda è ruotata di 180° e il
-     pin *n* cade sul pin *N+1-n*. Verifica di continuità sui GND prima di
-     alimentare;
-   - **rail di boost non portati** sul secondo attacco: logica presente,
-     elettroforesi impossibile, quindi nessun pixel si muove;
-   - **BUSY o RST fuori posizione**: il driver resta appeso in attesa e non
-     arriva alcun comando.
-
-   **Spiegazione che le comprende tutte, ed è la più probabile**: quella coda è
-   lo **slave di una coppia in cascade**, e da sola non può funzionare per
-   costruzione: niente oscillatore, niente booster, clock e tensioni dal
-   master. Lo dicono il datasheet SSD1683 §6.12 e il tag di fabbrica, che ha
-   l'elettronica analogica attorno a un solo connettore e l'altro nudo.
-
-   Dettaglio delle ipotesi e come distinguerle in
-   [docs/122c/panel_identification.md §5-§6](docs/122c/panel_identification.md#6-perchè-la-seconda-coda-resta-muta)
-   e [docs/fonti_esterne.md §4](docs/fonti_esterne.md).
-
-### Approvigionamento breakout FFC: usare 22 / 24 pin con 1 pin libero
-
-I breakout FFC 0.5 mm a **21 pin esatti** non sono uno standard di mercato:
-in pratica si trovano solo a **20 pin** (standard "TFT panel") o a **22 / 24
-pin**. La soluzione pratica è **usare un breakout da 22 o 24 pin lasciando
-1 (o più) pin scoperto su un lato**.
-
-> ⚠️ **Errore catastrofico da evitare.** Uno shift di 1 pin = pinout
-> completamente sbagliata = potenziale corto su `VCC` / `GND` distruttivo
-> per il controller del pannello. Il protocollo di verifica multimetro qui
-> sotto è **obbligatorio** prima di alimentare.
-
-#### Allineamento corretto
-
-Il FFC a 21 pin si infila nel connettore da 22 (o 24) pin allineato a **un
-solo lato**, lasciando 1 (o 3) pin liberi sul lato opposto:
-
-```
-Connettore 22 pin del breakout (vista dall'alto):
-┌─────────────────────────────────────────┐
-│ 1  2  3  4  5  6  7 ... 20 21 22        │
-│ ▒  ▒  ▒  ▒  ▒  ▒  ▒      ▒  ▒  ░        │  ░ = pin lasciato libero
-│ │  └──────── 21 pad del FFC ─────┘      │  ▒ = pad del FFC
-│ pin 1 del FFC                pin 21     │
-└─────────────────────────────────────────┘
-              allinea a SINISTRA (pin 22 libero)
-
-
-Connettore 24 pin del breakout (configurazione consigliata):
-┌────────────────────────────────────────────────┐
-│ 1  2  3  4  5  6  7 ... 20 21 22 23 24         │
-│ ▒  ▒  ▒  ▒  ▒  ▒  ▒      ▒  ▒  ░  ░  ░         │
-│ │  └──── 21 pad del FFC ─────┘                 │
-│ pin 1 del FFC          pin 21                  │
-└────────────────────────────────────────────────┘
-              allinea a SINISTRA (pin 22-24 liberi)
-```
-
-**Quale lato scegliere?** Tipicamente il pin 1 del FFC è marcato con un
-triangolino bianco/blu sul ribbon. Allineamento standard: il pin 1 del FFC
-va sul pin 1 del connettore. Quindi **lascia liberi i pin in eccesso
-sull'estremità opposta**. Se la marcatura non è visibile, il pin 1 del FFC
-è quasi sempre `VCC` o `GND`: si capisce con multimetro.
-
-#### Procedura di verifica multimetro (obbligatoria)
-
-1. **Inserisci il FFC nel breakout** allineato come deciso (es. tutto a
-   sinistra, sui pin 1..21).
-2. **Multimetro in continuità (beep test):** misura tra il pin 1 del
-   breakout (uscita DIP 2.54 mm) e ciascun pad esposto del FFC dal lato
-   opposto. Quello che dà beep è la giunzione. Verifica che corrisponda
-   davvero al pin 1 del FFC come previsto dal datasheet del pannello.
-3. **Test alimentazione (resistenza):** identifica `VCC` e `GND` del FFC
-   (di solito i pin estremi o adiacenti). Misura con multimetro in
-   resistenza tra questi 2:
-   - se dà ~0 Ω → **CORTO**, il FFC è inserito al contrario o shifted, NON ALIMENTARE;
-   - se dà alcune centinaia di kΩ o ∞ → OK, prosegui.
-4. Solo se il test passa, applica i 3.3V con un alimentatore current-limited
-   (es. ~100 mA) per i primi secondi e verifica che la corrente assorbita
-   sia ragionevole (decine di mA a riposo).
-
-#### Tabella alternative
-
-| Soluzione | Pro | Contro |
-|---|---|---|
-| **Breakout 22 pin, 1 pin libero** | Esatto count + 1, allineamento più sicuro (solo 1 pin in eccesso) | Meno comuni dei 24-pin |
-| **Breakout 24 pin, 3 pin liberi** ⭐ | Standard di mercato, facile da trovare (è lo stesso connettore Waveshare) | 3 pin liberi richiedono attenzione extra all'allineamento |
-| **Breakout "universale" 30 pin** | Copre anche pannelli più larghi futuri | Spazio sprecato in breadboard |
-| **Breakout 20 pin + taglio FFC** | Economico | **Distruttivo**, si perde 1 segnale, sconsigliato senza datasheet che confermi che il pin tagliato è NC |
-| **PCB custom 21 pin (Hirose FH12-21S-0.5SH)** | Soluzione definitiva, dimensione esatta | 1-2 settimane consegna, richiede KiCad/EasyEDA |
-
-⭐ **Soluzione consigliata**: breakout 24 pin. Sono lo stesso passo del
-connettore FFC interno della Waveshare board (24 pin 0.5 mm), facilissimi da
-reperire su AliExpress / Amazon a ~3 € l'uno. Cerca *"24 pin 0.5 mm FPC
-connector breakout DIP"*. Per il setup B servono **2 unità**.
-
-#### Verifica preliminare obbligatoria
-
-Prima di acquistare, misura con un calibro la **larghezza del FFC** del
-Solum 12.2":
-
-- 21 pin a **0.5 mm pitch** → larghezza ~11.5 mm (= 21 × 0.5 + margine);
-- 21 pin a **1.0 mm pitch** → larghezza ~21 mm.
-
-Se misuri ~21 mm il pitch è 1.0 mm e servono breakout 1.0 mm (raro su
-pannelli moderni ma capita su ESL vecchi).
-
-### Caveat hardware riassunti
-
-| Categoria | Vincolo |
-|---|---|
-| **Tensione** | Pannello NON 5V tolerant. VCC + tutte le data line a 3.3V. |
-| **Lunghezza jumper** | < 10 cm consigliato. > 15 cm → ringing visibile a 20 MHz. Se i byte SPI sono corrotti, abbassa il clock SPI. |
-| **Alimentazione** | Pacco da 6× CR2450 da datasheet → assorbimento non banale. Se la 3V3 cala sotto 3.0V durante refresh, alimenta il pannello da fonte esterna 3.3V. |
-| **BUSY_S su GPIO22** | Serve un pin con pull-down interno: un BUSY scollegato o aperto si legge libero invece di mandare le attese al timeout. I GPIO 34..39 sono input-only e senza pull. Per CS_S serve un GPIO output-capable: sulla board Waveshare **32**, in alternativa 4 o il 33, che la netlist mette su J3-8 (da confermare sulla serigrafia). 21 e 16 restano al sensore ambientale della dashboard. |
-| **Strapping pins** | GPIO 0, 2, 5, 12, 15 sono strapping. GPIO 15 (CS_M) è OK perchè parte HIGH. Evita di mettere il pannello su GPIO 0, 2, 12. |

@@ -205,6 +205,9 @@ static int32_t  patternMs46 = -1;   // pattern hardware sull'accent
 static int32_t  hvDetectMs = -1;    // BUSY della HV Ready Detection
 static int32_t  vciDetectMs = -1;   // BUSY della VCI Detection
 static int16_t  statusRead = -1;    // status 0x2F, se la lettura è valida
+static int8_t   readMode = -1;      // modo di lettura da SDA trovato dalla sonda W: -1 non cercato, -2 nessuno
+static int32_t  ramBitOff = -1;     // scostamento in bit della lettura di 0x27 (8 = il byte dummy)
+static int32_t  regBitOff = 0;      // scostamento in bit dei registri senza byte dummy
 static int32_t  bandsRefreshMs = -1;  // refresh del frame delle bande e dei box
 static int32_t  driverTilesMs = -1;   // refresh del frame della fase driver
 static int32_t  powerOnMs = -1;       // BUSY del power on 0xC0
@@ -213,8 +216,15 @@ static bool     busyStuckAtRest = false;  // BUSY già alto prima di ogni comand
 static int32_t  slaveOpcodeMs = -1;   // refresh della sonda a video a opcode|0x80
 static int8_t   secondSwresetState = 0;   // 0 non misurato, 1 il secondo connettore risponde a SWRESET, -1 no
 static int32_t  secondSwresetRiseMs = BUSY_NEVER_ROSE;   // ms alla salita del BUSY del secondo connettore
-static bool     sleepBusy03 = false;  // BUSY dopo 0x10 = 0x03
-static bool     sleepBusy11 = false;  // BUSY dopo 0x10 = 0x11
+/**
+ * Parametri di 0x10 provati dalla sonda del deep sleep, gli stessi della suite
+ * del 9.7": 0x01 è il Mode 1 del SSD1683, 0x03 l'unico che la Rev 1.0 del
+ * SSD1677 definisce, 0x11 quello di GDEM133Z91 e del driver stock 1160c.
+ */
+static const uint8_t SLEEP_PARAMS_N = 3;
+static const uint8_t SLEEP_PARAMS[SLEEP_PARAMS_N] = { 0x01, 0x03, 0x11 };
+static int8_t   sleepDorme[SLEEP_PARAMS_N] = { -1, -1, -1 };  // 1 ignora i comandi, 0 li esegue, -1 non provato
+static int8_t   sleepRam[SLEEP_PARAMS_N]   = { -1, -1, -1 };  // 1 RAM ritenuta al risveglio, 0 persa, -1 non misurata
 static uint8_t  sleepParamOk = 0x00;  // parametro di 0x10 che addormenta, 0 se nessuno
 static bool     sleepIgnoresCmd = false;  // da addormentato ignora anche un refresh
 static int32_t  wakeInitMs = -1;      // reset hardware più init dopo il sonno
@@ -514,7 +524,13 @@ struct Misura
   char        visto;     // esito registrato dalla risposta dell'operatore
 };
 
-static const uint8_t MISURE_MAX = 96;
+/**
+ * Una suite intera con `T` produce più di cento misure: il registro arriva al
+ * massimo dell'indice a 8 bit, ~4 KB, e oltre lo dice una volta invece di
+ * perdere righe in silenzio.
+ */
+static const uint8_t MISURE_MAX = 255;
+static bool misurePieneDetto = false;
 static Misura misure[MISURE_MAX];
 static uint8_t misureN = 0;
 
@@ -527,8 +543,25 @@ static uint8_t misureN = 0;
 static char sondaAttivaTasto = '-';
 
 
-/** Refresh non avviato, perchè il controller era occupato. */
+/** Refresh non avviato: dopo 0x20 il BUSY non è salito. */
 static const int32_t REFRESH_NON_ESEGUITO = -2;
+
+/**
+ * Testo di un esito negativo di misura, per le righe MEAS e le tabelle: i
+ * quattro valori sentinella dicono cose diverse, e stampati come "-1 ms" o "-"
+ * si confonderebbero con una durata o fra loro. nullptr per una durata vera.
+ */
+static const char* testoEsitoNegativo(int32_t ms)
+{
+  switch (ms)
+  {
+    case BUSY_NEVER_ROSE:      return "mai salito";
+    case REFRESH_NON_ESEGUITO: return "non eseguito";
+    case BUSY_STILL_HIGH:      return "ancora alto";
+    case BUSY_NON_MISURATO:    return "non misurato";
+    default:                   return (ms < 0) ? "negativo" : nullptr;
+  }
+}
 
 /**
  * Riga di misura, e registrazione. `caption` è LA STESSA STRINGA che la passata
@@ -540,11 +573,20 @@ static void measure(const char* caption, uint8_t seq22, int32_t ms)
 {
   char pre[8];
   prefissoRiga(pre, sizeof(pre));
+  char durata[16];
+  const char* neg = testoEsitoNegativo(ms);
+  if (neg) snprintf(durata, sizeof(durata), "%s", neg);
+  else     snprintf(durata, sizeof(durata), "%ld ms", (long)ms);
   if (seq22)
-    Serial.printf("%sMEAS  %-32s 22=%02X %7ld ms\n", pre, caption, seq22, (long)ms);
+    Serial.printf("%sMEAS  %-32s 22=%02X %12s\n", pre, caption, seq22, durata);
   else
-    Serial.printf("%sMEAS  %-32s        %7ld ms\n", pre, caption, (long)ms);
+    Serial.printf("%sMEAS  %-32s        %12s\n", pre, caption, durata);
 
+  if (misureN >= MISURE_MAX && !misurePieneDetto)
+  {
+    Serial.println(F("   registro delle misure pieno: le prossime righe restano solo nel log"));
+    misurePieneDetto = true;
+  }
   if (misureN < MISURE_MAX)
   {
     Misura& m = misure[misureN++];
@@ -560,16 +602,22 @@ static void measure(const char* caption, uint8_t seq22, int32_t ms)
 /** Ultima durata misurata con quel parametro di 0x22, -1 se non c'è. */
 static int32_t ultimaMisura(uint8_t seq22)
 {
-  for (int8_t i = (int8_t)misureN - 1; i >= 0; --i)
+  for (int16_t i = (int16_t)misureN - 1; i >= 0; --i)
     if (misure[i].seq22 == seq22 && misure[i].ms > 0)
       return misure[i].ms;
   return -1;
 }
 
-/** Annota l'esito visivo sull'ultima misura registrata. */
-static void annotaVisto(char c)
+/**
+ * Annota l'esito visivo sull'ultima misura del frame a cui la risposta si
+ * riferisce: fra il refresh e il gate una sonda può registrare altre misure, e
+ * l'ultima riga del registro non è detto sia quella del frame guardato. Lo usa
+ * chiediEsitoFrame().
+ */
+static void annotaVisto(char c, uint8_t frame)
 {
-  if (misureN > 0) misure[misureN - 1].visto = c;
+  for (int16_t i = (int16_t)misureN - 1; i >= 0; --i)
+    if (misure[i].frame == frame) { misure[i].visto = c; return; }
 }
 /** Intervallo di numeri prodotto da una sonda; primo = 0 se non ha prodotto. */
 static void rangeFrame(uint8_t sonda, uint8_t* primo, uint8_t* ultimo)
@@ -590,13 +638,28 @@ static void rangeFrame(uint8_t sonda, uint8_t* primo, uint8_t* ultimo)
  * fra la scrittura della RAM e il cambio del vetro c'è il gate, e in quel
  * momento la schermata da guardare è ancora la precedente.
  *
- * Il numero cresce sempre, anche col registro pieno: si perde una voce della
- * scheda, non la corrispondenza fra vetro e log.
+ * Il numero cresce sempre, anche col registro pieno: si perde la voce più
+ * vecchia della scheda, non la corrispondenza fra vetro e log. Dopo 255 riparte
+ * da 1, perchè 0 vuol dire "nessun frame" in tutto il registro.
  */
 static uint8_t registraFrame(const Frame& f)
 {
-  const uint8_t numero = ++contatoreFrame;
+  if (++contatoreFrame == 0) contatoreFrame = 1;
+  const uint8_t numero = contatoreFrame;
   numeroPrenotato = numero;
+  /**
+   * Registro pieno: esce la schermata più vecchia. Senza una voce libera il
+   * frame non verrebbe attivato, il gate non scatterebbe e la schermata dopo
+   * cancellerebbe questa senza che nessuno l'abbia guardata. L'indice del frame
+   * che aspetta il gate scala insieme alle voci.
+   */
+  if (registroFrameN >= FRAME_MAX)
+  {
+    memmove(&registroFrame[0], &registroFrame[1], sizeof(FrameOsservato) * (FRAME_MAX - 1));
+    --registroFrameN;
+    if (frameInAttesa > 1) --frameInAttesa; else frameInAttesa = 0;
+    Serial.println(F("   registro dei frame pieno: la schermata più vecchia esce dall'indice"));
+  }
   if (registroFrameN < FRAME_MAX)
   {
     FrameOsservato& r = registroFrame[registroFrameN];
@@ -608,11 +671,6 @@ static uint8_t registraFrame(const Frame& f)
     r.ms         = -1;
     r.senzaBadge = f.senzaBadge;
     framePrenotato = ++registroFrameN;
-  }
-  else
-  {
-    Serial.println(F("   registro dei frame pieno: questo non finisce nella scheda"));
-    framePrenotato = 0;
   }
   return numero;
 }
@@ -755,7 +813,7 @@ static void chiediEsitoFrame(uint8_t idx)
   }
   f.risposta = (int8_t)(scelta - 1);
   logLine("SEEN  %d", scelta);
-  annotaVisto((char)('0' + scelta));
+  annotaVisto((char)('0' + scelta), f.numero);
   if (d.caratteristica < C_COUNT)
     registraEsito(d.caratteristica, f.risposta, f.numero, false);
   else
@@ -911,8 +969,9 @@ static void printMisure()
     const Misura& m = misure[i];
     Serial.printf("  %c       ", m.sonda);
     if (m.seq22) Serial.printf("%02X  ", m.seq22); else Serial.print(F("--  "));
-    if (m.ms < 0) Serial.print(F("      -"));
-    else          Serial.printf("%7ld", (long)m.ms);
+    const char* neg = testoEsitoNegativo(m.ms);
+    if (neg) Serial.printf("%7.7s", neg);
+    else     Serial.printf("%7ld", (long)m.ms);
     Serial.printf("   %c   %s", m.visto, m.caption);
     if (m.frame) Serial.printf("  [%u]", (unsigned)m.frame);
     Serial.println();

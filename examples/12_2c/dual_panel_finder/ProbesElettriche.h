@@ -164,10 +164,10 @@ static void sweepInitCandidates()
     p.swresetMs   = sw;
     p.pattern47Ms = patternMs47;
     p.pattern46Ms = patternMs46;
-    p.powerOnMs   = logicOnly() ? BUSY_NEVER_ROSE : powerOnMs;
-    p.powerOffMs  = logicOnly() ? BUSY_NEVER_ROSE : powerOffMs;
-    p.hvMs        = logicOnly() ? BUSY_NEVER_ROSE : hvDetectMs;
-    p.vciMs       = logicOnly() ? BUSY_NEVER_ROSE : vciDetectMs;
+    p.powerOnMs   = logicOnly() ? BUSY_NON_MISURATO : powerOnMs;
+    p.powerOffMs  = logicOnly() ? BUSY_NON_MISURATO : powerOffMs;
+    p.hvMs        = logicOnly() ? BUSY_NON_MISURATO : hvDetectMs;
+    p.vciMs       = logicOnly() ? BUSY_NON_MISURATO : vciDetectMs;
     if (logicOnly()) { patternMs47 = salva47; patternMs46 = salva46; }
     /**
      * "Vivo" non vuol dire che stampa: vuol dire che ha eseguito almeno un
@@ -277,7 +277,8 @@ static void sweepOpcodeBit7()
 }
 
 /**
- * Il MUX: che valori il controller ACCETTA, senza spendere un refresh.
+ * Il MUX: il controller resta vivo dopo la scrittura di ogni valore? Senza
+ * spendere un refresh.
  *
  * Spendeva tre refresh per cronometrare la durata a MUX diversi, e quella
  * domanda è chiusa — sul 9.7", stesso silicio, la durata NON scala: 24010,
@@ -285,31 +286,46 @@ static void sweepOpcodeBit7()
  * rate e la scansione non lo satura, quindi rimisurarlo qui costerebbe un
  * minuto per riconfermare un fatto.
  *
- * Quello che resta da sapere sul MUX è SPAZIALE — fino a dove il controller
- * scandisce davvero — e lo legge la sonda dell'identità del die, che al valore
- * fuori specifica associa un righello. Qui si verifica solo che il registro
- * prenda il valore: l'init dopo ogni scrittura dice se il chip ha risposto, e
- * un valore rifiutato si vede subito senza guardare il vetro.
+ * Se il registro abbia PRESO il valore non si legge elettricamente: 0x01 non ha
+ * una lettura, e lo SWRESET dell'init avviene prima della scrittura, quindi la
+ * sua durata non dipende dal MUX. Quello che il BUSY può dire è se dopo la
+ * scrittura il controller esegue ancora i comandi: un CRC 0x34 che alza il BUSY
+ * subito dopo l'init col MUX scritto esclude un valore che blocca il chip. Fino a
+ * dove il controller scandisce davvero è una domanda SPAZIALE, e la chiude la
+ * sonda dell'identità del die (tasto 0) col righello sul vetro.
  */
 static int32_t muxSweepMs[MUX_PASSES] = { -1, -1, -1, -1 };
 
 static void sweepMuxTiming()
 {
   logLine("la durata non scala col MUX: misurato sul 9.7\", 24010 / 24031 / 24033 ms");
-  logLine("a MUX 671 / 335 / 167. Qui si verifica solo che il registro accetti");
+  logLine("a MUX 671 / 335 / 167. Qui si verifica che il controller resti vivo dopo la scrittura");
 
   for (uint8_t k = 0; k < MUX_PASSES; ++k)
   {
     const uint16_t mux = cfg.mux[k];
     logLine("-- MUX %s%s", muxEtichetta(k),
             (mux > MUX_SPEC_MAX) ? "  (fuori dalla specifica 300..680)" : "");
-    muxSweepMs[k] = initPanel(CAND_DRIVER, mux);
-    if (muxSweepMs[k] < 0)
-      verdict("con MUX %u il controller non ha risposto allo SWRESET", (unsigned)mux);
+    if (initPanel(CAND_DRIVER, mux) < 0)
+    {
+      muxSweepMs[k] = BUSY_NEVER_ROSE;
+      verdict("con MUX %s il controller non ha risposto allo SWRESET dell'init: la passata non dice niente del MUX",
+              muxEtichetta(k));
+      continue;
+    }
+    writeCommand(0x34);   // CRC dell'OTP: alza il BUSY per qualche ms
+    muxSweepMs[k] = waitBusy(5000);
+    measure("CRC 0x34 DOPO IL MUX", 0, muxSweepMs[k]);
+    const char* dopo = (mux == MUX_NOT_WRITTEN) ? "senza scrivere il MUX" : "dopo la scrittura";
+    if (muxSweepMs[k] >= 0)
+      verdict("MUX %s, %s: il controller esegue ancora (CRC in %ld ms)",
+              muxEtichetta(k), dopo, (long)muxSweepMs[k]);
+    else
+      verdict("MUX %s, %s: il CRC non ha risposto (%s), il valore può aver bloccato il controller",
+              muxEtichetta(k), dopo, testoEsitoNegativo(muxSweepMs[k]));
   }
 
-  logLine("i valori accettati sono quelli con uno SWRESET misurato: la lettura");
-  logLine("spaziale la fa la sonda dell'identita' del die (tasto 0)");
+  logLine("se il registro abbia preso il valore lo dice il vetro: righello della sonda dell'identita' del die (tasto 0)");
   initPanel(CAND_DRIVER, cfg.gate);
 }
 
@@ -615,19 +631,19 @@ static void probeImprontaCoda()
   imp.swresetMs = initPanel(CAND_MINIMAL, MUX_NOT_WRITTEN);
 
   imp.pattern47Ms = patternFill(0x47, bwPatternFor(true), "PATTERN 0x47 B/W");
-  imp.pattern46Ms = patternFill(0x46, 0x00,               "PATTERN 0x46 ACCENT");
+  imp.pattern46Ms = patternFill(0x46, 0x77,               "PATTERN 0x46 ACCENT");
 
   /**
    * Power on, HV Ready e VCI Detection vogliono clock e analogico accesi, cioè un
    * 0x22 con bit analogici seguito da 0x20. In sola logica non si mandano, e le
-   * tre colonne restano a -1, non misurato.
+   * tre colonne restano BUSY_NON_MISURATO.
    */
   if (logicOnly())
   {
     logLine("modalità sola logica: power on, HV Ready 0x14, VCI 0x15 e power off non eseguiti");
-    imp.powerOnMs = BUSY_NEVER_ROSE;
-    imp.hvMs      = BUSY_NEVER_ROSE;
-    imp.vciMs     = BUSY_NEVER_ROSE;
+    imp.powerOnMs = BUSY_NON_MISURATO;
+    imp.hvMs      = BUSY_NON_MISURATO;
+    imp.vciMs     = BUSY_NON_MISURATO;
   }
   else
   {
@@ -710,40 +726,48 @@ static void probeTreFili()
 }
 
 /**
- * Reset a ritentativi con attese crescenti, come fa il firmware di fabbrica
- * OEPL (`for (attempt = 10;; attempt += 20)`), contro il singolo impulso da
- * 10 ms del driver. Se una coda ha bisogno di più tempo o di più tentativi per
- * uscire dal reset, un impulso solo la lascia muta e non c'è niente nel log che
- * lo dica.
+ * Reset a durate crescenti, come fa il firmware di fabbrica OEPL (`for (attempt
+ * = 10;; attempt += 20)`), contro il singolo impulso da 10 ms del driver. Se una
+ * coda ha bisogno di più tempo per uscire dal reset, un impulso solo la lascia
+ * muta e non c'è niente nel log che lo dica.
  *
- * Lo SWRESET, che segue, alza il BUSY per 2 ms misurati sul 9.7": i 200 ms che
- * il driver aspetta dopo di lui sono cento volte tanto.
+ * Il criterio è lo SWRESET subito dopo ogni impulso, non il BUSY del reset
+ * hardware: su questo die il reset hardware non alza mai il BUSY, nemmeno sulla
+ * coda lunga che funziona, quindi "BUSY mai mosso" non distinguerebbe un chip
+ * pronto da uno muto. Un BUSY che sale dopo lo SWRESET vuol dire che il chip è
+ * uscito dal reset e prende i comandi; la durata più corta che lo ottiene è il
+ * minimo per reset_duration del driver.
+ *
+ * Lo SWRESET alza il BUSY per 2 ms misurati: i 200 ms che il driver aspetta dopo
+ * di lui sono cento volte tanto.
  */
 static void probeResetRitentativi()
 {
   static const uint8_t DURATE[] = { 2, 10, 20, 50 };
+  int16_t minimo = -1;
   for (uint8_t k = 0; k < sizeof(DURATE) / sizeof(DURATE[0]); ++k)
   {
-    const uint8_t t = resetPanelTentativi(4, DURATE[k]);
-    if (t == 0 && resetSawBusyStuckHigh)
-      logLine("impulso da %u ms: BUSY salito e mai sceso (fisso alto), non conta come risposta al reset",
-              (unsigned)DURATE[k]);
-    else if (t == 0)
-      logLine("impulso da %u ms: BUSY mai mosso in 4 tentativi", (unsigned)DURATE[k]);
+    const uint8_t t = resetPanelTentativi(1, DURATE[k]);
+    const char* busyReset = (t > 0) ? "il BUSY del reset si è mosso"
+                          : resetSawBusyStuckHigh ? "il BUSY del reset è rimasto alto"
+                                                  : "il BUSY del reset non si è mosso";
+    writeCommand(0x12);
+    const int32_t sw = waitBusy(1000);
+    if (sw >= 0)
+      logLine("impulso da %2u ms: %s, SWRESET risponde in %ld ms",
+              (unsigned)DURATE[k], busyReset, (long)sw);
     else
-      logLine("impulso da %u ms: BUSY mosso al tentativo %u su 4",
-              (unsigned)DURATE[k], (unsigned)t);
-    if (t == 1)
-    {
-      verdict("un impulso da %u ms basta al primo colpo: il reset del driver va bene",
-              (unsigned)DURATE[k]);
-      break;
-    }
-    if (t > 1)
-      verdict("servono %u tentativi con impulso da %u ms: il driver ne fa uno solo",
-              (unsigned)t, (unsigned)DURATE[k]);
+      logLine("impulso da %2u ms: %s, SWRESET %s",
+              (unsigned)DURATE[k], busyReset, testoEsitoNegativo(sw));
+    if (sw >= 0 && minimo < 0) minimo = DURATE[k];
+    delay(200);   // il controller ignora i comandi per un po' dopo lo SWRESET
   }
+  if (minimo >= 0)
+    verdict("il controller esce dal reset già con un impulso da %d ms (il driver ne usa 10)", (int)minimo);
+  else
+    verdict("con nessuna durata di reset il controller risponde allo SWRESET: il guasto non è la durata del reset");
 
+  resetPanel();
   writeCommand(0x12);
   const int32_t sw = waitBusy(1000);
   measure("SWRESET DOPO IL RESET", 0, sw);

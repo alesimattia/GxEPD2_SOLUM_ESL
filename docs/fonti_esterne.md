@@ -4,7 +4,7 @@ Materiale raccolto fuori dai datasheet, con le deduzioni che ne seguono e le pro
 suggerisce. Le fonti primarie sono archiviate in questa cartella: quanto segue serve a sapere
 cosa contengono e cosa se ne ricava.
 
-Documenti correlati: [`122c/panel_identification.md`](122c/panel_identification.md),
+Documenti correlati: [`122c/cable_linking.md`](122c/cable_linking.md),
 [`../README.md`](../README.md), [`../README_122c.md`](../README_122c.md).
 
 Datasheet Solomon Systech archiviati qui, e a cosa servono:
@@ -12,7 +12,7 @@ Datasheet Solomon Systech archiviati qui, e a cosa servono:
 | File | Cosa è | Perchè sta qui |
 |---|---|---|
 | [`SSD1677_Rev1.0_2018-11_Solomon-Systech.pdf`](SSD1677_Rev1.0_2018-11_Solomon-Systech.pdf) | 960 source × 680 gate, BWR, command set SSD16xx | è il controller della 9.7" |
-| [`SSD1683_Rev1.0_2021-01_Solomon-Systech.pdf`](SSD1683_Rev1.0_2021-01_Solomon-Systech.pdf) | 400 × 300, stessa famiglia | è l'unico della famiglia che documenti la **cascade** (§6.12), vedi §4 |
+| [`SSD1683_Rev1.0_2021-01_Solomon-Systech.pdf`](SSD1683_Rev1.0_2021-01_Solomon-Systech.pdf) | 400 × 300, stessa famiglia | è l'unico della famiglia che documenti la **cascade** (§6.12), vedi [`122c/cable_linking.md`](122c/cable_linking.md) §1 |
 | [`SSD2677_Rev1.1_2023-08_Solomon-Systech.pdf`](SSD2677_Rev1.1_2023-08_Solomon-Systech.pdf) | 960 × 680, RAM a **2 bit/pixel**, command set in stile UC | è il chip a 4 colori della stessa taglia, vedi §5 |
 | [`SSD2677_Rev1.0_2024-03_Solomon-Systech.pdf`](SSD2677_Rev1.0_2024-03_Solomon-Systech.pdf) | stesso chip, documento più esteso (35 pagine) | contiene la sezione cascade e il command set completo |
 
@@ -135,13 +135,13 @@ quarto di quella delle pratiche Core 12.2". Da qui non arriva nessuna risposta s
 
 ### 12.2" Core
 
-Le foto della pratica sono 4032 × 3024 salvate a strisce da 252 righe dentro il PDF. Ricomposte:
-
-- [`122c/fcc/122_core_tag_board_due_FFC.jpg`](122c/fcc/122_core_tag_board_due_FFC.jpg) — la scheda
-  `M3_NEWTON_CORE_12.2_TAG_H07 2024.02.22` intera;
-Sulla stessa foto, i due connettori FFC hanno **larghezza e passo identici** (misurati sul profilo
+Le foto della pratica sono 4032 × 3024 salvate a strisce da 252 righe dentro il PDF
+[`122c/fcc/fcc_2AFWN-EL122H5CRC_internal_photos.pdf`](122c/fcc/fcc_2AFWN-EL122H5CRC_internal_photos.pdf);
+le ricomposizioni non sono nel repo, che tiene solo le foto corrispondenti all'esemplare (la scheda del
+tag `EL122R2CRN` è in [`122c/my_panel/`](122c/my_panel/)). Nella scheda
+`M3_NEWTON_CORE_12.2_TAG_H07 2024.02.22` intera i due connettori FFC hanno **larghezza e passo identici** (misurati sul profilo
 di intensità: stessa larghezza al pixel, ~24 contatti ciascuno), quindi le due code montano lo
-stesso connettore. Quello che invece **non** è simmetrico è l'elettronica attorno: vedi §4.
+stesso connettore. Quello che invece **non** è simmetrico è l'elettronica attorno: vedi [`122c/cable_linking.md`](122c/cable_linking.md) §1.
 
 
 ## 3. OpenEPaperLink — firmware dei tag nRF52811
@@ -170,7 +170,7 @@ activation) vengono scritti una volta sola, senza offset.
 convenzione: il secondo controller non vuole un CS proprio e risponde agli opcode con il bit 7
 alto. Attenzione però a cosa questo NON implica: lo slave non diventa pilotabile per il solo fatto
 di essere indirizzato, perchè in cascade non ha nè oscillatore nè booster e dipende dai rail del
-master. Serve prima il ponte fra le due code — vedi §4.
+master. Serve prima il ponte fra le due code — vedi [`122c/cable_linking.md`](122c/cable_linking.md).
 
 ### 3.2 `HAL_Newton_M3.h` + `epd_spi.cpp` — sul cavo del pannello c'è più di quello che usiamo
 
@@ -230,75 +230,10 @@ Il ramo `case 0x19` (9.7") è ora condiviso con `case 0x0A` (11.6") e scrive
 da un'altra base di codice (firmware "Universal", in C) e non ha questa discrepanza.
 
 
-## 4. Cascade mode: perchè la seconda coda non può funzionare da sola
+## 4. Cascade mode e collegamento della coda corta
 
-Fonte primaria: **datasheet SSD1683 §6.12**, archiviato in
-[`SSD1683_Rev1.0_2021-01_Solomon-Systech.pdf`](SSD1683_Rev1.0_2021-01_Solomon-Systech.pdf).
-Il testo, verbatim:
-
-> The SSD1683 has a cascade mode that can cascade 2 chips [...] The pin M/S# is used to configure
-> the chip. When M/S# is connected to VDDIO, the chip is configured as a master chip. When M/S# is
-> connected to VSS, the chip is configured as a slave chip. [...] When the chip is configured as a
-> slave chip, **its oscillator and booster & regulator circuit will be disabled. The oscillator
-> clock and all booster voltages will come from the master chip.** Therefore, the corresponding
-> pins including **CL, VDD, VGH, VGL, VSH1, VSH2, VSL, VGL and VCOM must be connected to the master
-> chip.**
-
-Il master va poi messo in cascade via software: comando **`0x21`, secondo parametro, bit B[4]
-*ckouten*** — 0 chip singolo, 1 cascade, con la nota *"For cascade mode, connect CL pin between
-Master sample with Slave sample"*.
-
-### Le cinque evidenze, e cosa vale ciascuna
-
-| # | Evidenza | Forza |
-|---|---|---|
-| 1 | Sul tag di fabbrica del 12.2" **un connettore FFC ha tutta l'elettronica analogica** (switcher, induttore, diodi, condensatori) e **l'altro è nudo**, con un fascio di piste che arriva dal primo. Verificato sulle foto PRO e su quelle Core a 4032 × 3024 | **diretta sul nostro pannello**: un chip con booster proprio avrebbe le sue passive lì accanto, e non ce ne sono |
-| 2 | L'HAL del tag nRF52811 ha **un solo `EPD_CS`** per il pannello (`HAL_Newton_M3.h`) | diretta: due chip su un CS non sono separabili se non per opcode |
-| 3 | `dualssd.cpp` di OEPL indirizza il secondo chip con **opcode\|0x80** e scrive `0x21` con **B = 0x10**, cioè il bit di cascade | il codice di fabbrica reimplementato, sulla stessa famiglia |
-| 4 | GxEPD2 upstream fa **esattamente lo stesso** per il Good Display GDEY0579Z93 (5.79", 792×272, SSD1683, due chip): `src/gdey3c/GxEPD2_579c_GDEY0579Z93.cpp` | implementazione indipendente e funzionante dello stesso meccanismo |
-| 5 | Il bring-up: con una coda si stampa 960 × 384 — è la metà che il firmware di produzione già disegna — e con l'altra, stesso cablaggio, non si stampa niente | comportamento previsto da master/slave, non da due chip pari |
-| 6 | **Il conto dei gate.** L'SSD1677 ha 960 source e **680 gate**. Nativi: 9.7" = 672 gate, 11.6" = 640 (UICR `Xres 0x0280`), 12.2" = **768** | **derivazione, non osservazione**: il 12.2" sfora il limite di un chip solo, quindi due controller sono obbligati e lo split **deve** stare sull'asse gate — su quello source un chip solo basterebbe |
-| 7 | **Il pin table dell'SSD1677 stesso**: `M/S#` esiste ed è dato *"reserved pin, should be connected to VDDIO"*; `CL` è **I/O**, *"should be left open in application"*, e compare nelle caratteristiche elettriche sia fra i VIH d'ingresso sia fra i VOH d'uscita | sono gli stessi due pin che l'SSD1683 §6.12 usa per la cascade: **l'hardware c'è nel nostro chip**, la Rev 1.0 lo classifica solo come riservato |
-
-### Cosa NON è ancora dimostrato
-
-- **Che il die del 12.2" sia esattamente un SSD1683.** Non può esserlo: SSD1683 è 400 × 300, qui
-  servono 960 sorgenti per chip. È un fratello della stessa generazione.
-- **Che la cascade valga anche nella direzione gate.** Il datasheet la descrive per estendere le
-  sorgenti (2 × 400 = 800 su 300 gate, e l'SSD2677 arriva a 1920 × 680 con lo stesso meccanismo);
-  il nostro pannello è diviso sulle gate (2 × 384 su 960 sorgenti). Il meccanismo elettrico — slave
-  senza oscillatore nè booster, comandato per opcode — non dipende da come è diviso il pannello: è
-  una proprietà dello strap `M/S#`. Ma la formulazione del datasheet parla di sorgenti, quindi la
-  topologia gate resta un'estrapolazione.
-- **Che la nostra 9.7" sia un SSD1677 Rev 1.0 puro.** Tre indizi dicono di no, e concordano: la
-  Rev 1.0 definisce `0x21` con **un solo parametro**, mentre l'init di fabbrica della 9.7" in
-  `unissd.cpp` scrive `0x21` con **due byte** (`0x08 0x00`), che è la forma SSD1683; un reference
-  SSD1677 di terzi (<https://github.com/bigbag/papyrix-reader>, `docs/ssd1677-driver.md`) scrive
-  anch'esso `0x21` a due byte, `0x40 0x00`, e commenta il secondo con **"single chip"** — cioè
-  proprio il `ckouten` dell'SSD1683; e il pin `CL` è dichiarato bidirezionale pur essendo "da
-  lasciare aperto". La nostra copia del datasheet è più vecchia del silicio che abbiamo in mano.
-- **Dove corrano davvero i rail fra i due connettori.** Le foto mostrano il fascio ma non
-  permettono di seguire pista per pista. Lo chiude un multimetro fra i due FFC a pannello staccato.
-
-### Controesempio utile
-
-Non tutti i pannelli a due controller si pilotano così: `src/gdem/GxEPD2_1085_GDEM1085T51.cpp` di
-GxEPD2 (10.85", 1360 × 480) usa un **secondo chip select** (`_cs2`) e comandi di famiglia UC
-(`0x91`/`0x92` partial in/out). Separate-CS e cascade sono due mondi, e la discriminante è la
-famiglia del controller: SSD16xx cascade, UC due CS. Il 12.2" sta nel primo.
-
-### Come si cabla, se la lettura è giusta
-
-Non "un secondo CS su GPIO32", ma:
-
-- **un solo** CS, SCK, MOSI, D/C, RES, BUSY, condivisi dai due chip;
-- un **ponte passivo fra le due code** che porti CL, VDD, VGH, VGL, VSH1, VSH2, VSL, VCOM dal
-  connettore master al connettore slave, cioè quello che fa il tag di fabbrica con quel fascio di
-  piste;
-- `M/S#` dello slave a VSS e quello del master a VDDIO — se il pin è portato sul FFC;
-- `BS1` basso su entrambe (4 fili);
-- nel firmware: `0x21` con B[4] = 1 sul master, e ogni comando indirizzato allo slave con
-  l'opcode sommato a `0x80`; init, power on e refresh restano in broadcast.
+Spostato in [`122c/cable_linking.md`](122c/cable_linking.md): ipotesi della cascade (datasheet SSD1683 §6.12), incognite del
+collegamento, misure e criteri di decisione; schema del cablaggio in `122c/cable_linking.html`.
 
 ## 5. SSD2677 — il fratello a 4 colori della stessa taglia
 
@@ -368,7 +303,7 @@ un formato che la 9.7" non parla.
 **GDEM133T91** è 13.3", **960 × 680**, **un solo SSD1677 e una sola coda**, e il suo init programma
 `0x01` MUX = **679** (`A7 02 00`) e cursore `0x4F` = 679. È il pannello a chip singolo più grande
 esistente su questo silicio e cade esattamente sul limite dichiarato dal datasheet. Il conto che
-obbliga il 12.2" a due controller con split sull'asse gate (§4) regge quindi anche dal lato
+obbliga il 12.2" a due controller con split sull'asse gate ([`122c/cable_linking.md`](122c/cable_linking.md) §1) regge quindi anche dal lato
 mercato: nessuno spinge un SSD1677 oltre 680 righe.
 
 ### 6.3 Come è cablato un pannello a due code, e cosa dice della cascade
@@ -391,7 +326,7 @@ Il confronto chiude un dubbio e ne lascia aperto un altro. L'asimmetria master/s
 indipendenti la paga con **N chip select e N sezioni di boost**, mentre il tag di fabbrica della
 12.2" ha un solo CS, una sola sezione analogica e il secondo connettore nudo alimentato da un fascio
 di piste che arriva dal primo. Il conteggio dei pin esclude la topologia a controller indipendenti;
-resta la cascade (§4).
+resta la cascade ([`122c/cable_linking.md`](122c/cable_linking.md) §1).
 
 Ne segue anche una nota sul `|0x80`: con un secondo chip select il broadcast non richiederebbe di
 sommare `0x80` all'opcode, basterebbero due CS bassi insieme — è esattamente quello che fa
@@ -413,22 +348,9 @@ La 9.7" di Waveshare è **IT8951, 1200 × 825, scala di grigi, interfaccia paral
 parentela con la nostra. Su Waveshare non esiste nulla di SPI in quella taglia — per la 9.7"
 l'unico riferimento utile resta Good Display 10.2".
 
-## 7. Prove che ne derivano, in ordine di costo
+## 7. Prove che ne derivano
 
-1. **Ponte dei rail fra le due code + opcode `|0x80` + `0x21` B[4] = 1.** Le tre cose vanno
-   insieme: senza il ponte lo slave non ha clock nè alte tensioni e non può rispondere comunque,
-   senza il bit di cascade il master non emette CL, senza l'offset non lo si indirizza. Provare
-   l'offset da solo su una coda sola serve a poco: può solo dire se il chip di QUELLA coda è lo
-   slave.
-2. **Individuare BS sulla coda e forzarlo basso**: spiega sia una coda muta sia comportamenti
-   erratici su quella buona.
-3. **Posizione dello switch 1 della board** (A = 3R contro B = 0.47R): parametro del booster mai
-   considerato, agisce sull'elettroforesi.
-4. **VPP ed EEPROM di pannello**: se si individua la linea di lettura, `0x2E` chiude il part number
-   del controller e la EEPROM può dire in chiaro waveform e dati del vetro.
-5. **Etichetta `YMS...` sul retro del vetro** del pannello del progetto: identifica il vetro
-   indipendentemente dal codice ESL.
-
+Spostate in [`122c/cable_linking.md`](122c/cable_linking.md) (§2-§7: incognite, misure, decisione, prove di conferma).
 
 ## 8. Waveform: partial senza grigio e refresh pieno più veloce
 

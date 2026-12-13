@@ -27,7 +27,7 @@
 //     master activation alla fine del ciclo. Niente fast partial update, e
 //     nemmeno partial d'area: vedi hasFastPartialUpdate.
 //
-// Controller e geometria (misurati, vedi docs/122c/panel_identification.md):
+// Controller e geometria (misurati, vedi docs/122c/cable_linking.md):
 //   Ogni controller pilota 960x384 e lo split cade sull'asse corto del
 //   pannello: in coordinate driver sono due bande orizzontali, righe 384..767
 //   al master, cioè la coda lunga, che dipinge la metà dal proprio lato, e

@@ -6,7 +6,7 @@ file. Serve perchè l'ESP32 non può scrivere sul disco del PC e le sonde ora
 fanno domande a runtime: il run dev'essere interattivo e registrato insieme.
 
 Nessuna dipendenza: solo libreria standard. La porta viene messa in raw con
-stty, poi si fa select() su stdin e sulla porta.
+termios, poi si fa select() su stdin e sulla porta.
 
   python3 registra_run.py /dev/cu.usbmodemXXXX
   python3 registra_run.py /dev/cu.usbmodemXXXX -b 115200 -o cartella/
@@ -18,7 +18,6 @@ import argparse
 import glob
 import os
 import select
-import subprocess
 import sys
 import termios
 import tty
@@ -33,10 +32,39 @@ def porte_disponibili():
 
 
 def apri_porta(porta, baud):
-    """Mette la porta in raw al baud richiesto e la apre in lettura/scrittura."""
-    subprocess.run(["stty", "-f", porta, str(baud), "raw", "-echo",
-                    "-hupcl", "cs8", "-cstopb", "-parenb"], check=True)
-    return os.open(porta, os.O_RDWR | os.O_NOCTTY)
+    """
+    Apre la porta in lettura/scrittura e la mette in raw al baud richiesto,
+    8N1 senza HUPCL. La configurazione si applica al descrittore già aperto:
+    su macOS quella impostata prima da un altro processo (stty -f) si perde
+    alla sua chiusura, e la porta si riapre a 9600 baud.
+    """
+    velocita = getattr(termios, f"B{baud}", None)
+    if velocita is None:
+        raise SystemExit(f"baud {baud} non supportato da termios")
+    fd = os.open(porta, os.O_RDWR | os.O_NOCTTY)
+    tty.setraw(fd)
+    attr = termios.tcgetattr(fd)
+    attr[2] = (attr[2] & ~(termios.HUPCL | termios.CSTOPB | termios.PARENB | termios.CSIZE)
+               | termios.CS8 | termios.CLOCAL | termios.CREAD)
+    attr[4] = attr[5] = velocita
+    termios.tcsetattr(fd, termios.TCSANOW, attr)
+    return fd
+
+
+def eco(tasti):
+    """
+    Eco locale dei tasti inoltrati, solo a schermo e mai nel log: setcbreak
+    spegne quello del terminale e la board non ripete ciò che riceve. Backspace
+    e gli altri caratteri di controllo si mostrano in notazione ^X, perchè la
+    board li riceve come caratteri e non cancella niente.
+    """
+    out = []
+    for b in tasti:
+        if b == 0x0A or 0x20 <= b < 0x7F:
+            out.append(chr(b))
+        else:
+            out.append("^" + chr(b ^ 0x40))
+    return "".join(out)
 
 
 def main():
@@ -69,6 +97,8 @@ def main():
     log.write(f"# {args.porta} @ {args.baud} baud, {datetime.now():%Y-%m-%d %H:%M:%S}\n")
 
     print(f"registro su {percorso}   (Ctrl-C per chiudere)", file=sys.stderr)
+    print("aprire la porta non riavvia la board: se non compare niente premi h per il menu,"
+          " o il tasto reset della board per il log dal boot", file=sys.stderr)
 
     # stdin in raw, così i tasti arrivano alla board senza aspettare l'invio;
     # ma l'invio va inoltrato come '\n', che è quello che leggiRiga() si aspetta.
@@ -94,7 +124,11 @@ def main():
                 tasti = os.read(stdin_fd, 64)
                 if not tasti:
                     break
-                os.write(fd, tasti.replace(b"\r", b"\n"))
+                tasti = tasti.replace(b"\r", b"\n")
+                os.write(fd, tasti)
+                if tty_prima:
+                    sys.stdout.write(eco(tasti))
+                    sys.stdout.flush()
     except KeyboardInterrupt:
         pass
     finally:

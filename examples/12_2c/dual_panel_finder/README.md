@@ -110,11 +110,33 @@ parentesi è il **minimo**, cioè quello che la sonda spende con l'esaustivo spe
 | `3` | costo del push ai tre clock | il clock di `selectSPI` |
 | `4` | **impronta della coda, e confronto** | il modello di indirizzamento, con la tabella sopra; BUSY letto con i due pull |
 | `5` | **SPI a 3 fili, inconcludente con BS1 a GND** | niente nel driver: sulla breakout, dove BS1 è un pad libero, dice se serve un pull-down |
-| `6` | **reset a ritentativi** | `reset_duration` di `init()`, cioè l'impulso di `_reset()` della base, e l'attesa dopo lo SWRESET; un BUSY fisso alto non conta come risposta |
+| `6` | **reset a durate crescenti** | `reset_duration` di `init()`, cioè l'impulso di `_reset()` della base, e l'attesa dopo lo SWRESET. Il criterio è lo SWRESET che risponde dopo ogni impulso: su questo die il reset hardware non alza mai il BUSY, nemmeno sulla coda che funziona |
+| `W` | **registri e waveform dell'OTP, letti da SDA** | la base di ogni LUT custom: la waveform di fabbrica per banco di temperatura, oltre a status, user ID e opzioni OTP |
+
+**Le letture escono dal pin SDA, non da GPIO12.** Il FFC non porta una linea SDO e il datasheet
+(Table 6-1 nota 2) fa uscire i dati sullo stesso pin dell'ingresso: sulla Waveshare è GPIO14, il
+MOSI, messo in ingresso dopo il comando con SCK in bit-bang (`readRaw()` in `Controller.h`).
+GPIO12 è un MISO fittizio e resta solo come modo di controllo. La sonda `W` procede per passi e si
+ferma al primo che fallisce:
+
+1. **percorso di lettura**: 16 byte noti in `0x24` e `0x26`, riletti con `0x27` nei tre modi
+   pubblicati (OpenEPaperLink, datasheet, LUT-playground) più il controllo su GPIO12; il modo
+   trovato vale poi anche per i registri letti dalla sonda `1`;
+2. **registri**: status `0x2F` (POR `0x01`), temperatura `0x1B`, user ID `0x2E`, opzioni OTP
+   `0x2D` (VCOM, display mode, versione della waveform);
+3. **`0x33` a testo noto**: la LUT della sonda `l` caricata nel registro e cercata nella risposta,
+   anche per sapere se tornano le tensioni;
+4. **waveform di fabbrica** alla temperatura attuale (`0xB1` + `0x33`), in esadecimale e decodificata
+   per gruppo;
+5. **banchi per temperatura** (`0x18 = 0x48`, `0x1A`, `0x91`) da 0 a 40 °C, solo quelli distinti;
+   dove la sonda `g` ha misurato una durata, stima e misura a confronto verificano la decodifica.
+
+Non spende refresh: la LUT di prova non pilota mai il film e `0xB1`/`0x91` caricano senza bit
+analogici, quindi gira anche in sola logica.
 
 Le sonde elettriche sono **puntabili sul secondo connettore** (tasto `B`, o la fase 2 di `t`): le
 primitive di bus leggono una coppia (CS, BUSY) bersaglio, J1 (15/25) oppure il secondo connettore
-(32/22), quindi `1`, `2`, `4`, `5` e `6` misurano anche la coda corta con la lunga ferma. Quando il
+(32/22), quindi `1`, `2`, `4`, `5`, `6` e `W` misurano anche la coda corta con la lunga ferma. Quando il
 bersaglio è il secondo connettore con il cablaggio a sola logica, i comandi analogici (power on,
 `0x14`, `0x15`, il refresh) sono bloccati. Un BUSY che non sale è un esito a sè (**mai salito**, non
 una durata di 0 ms) e un BUSY che non scende è **ancora alto**: nessuno dei due si legge come
@@ -138,16 +160,16 @@ risposta del controller.
 | `9` | 4 bande dei piani più i box | 1 | il quarto colore, la finestra parziale in X |
 | `a` | partial d'area | 3 (+4) | `hasFastPartialUpdate`, `partial_refresh_time` |
 | `d` | differenziale | 1 (+4) | se il controller confronta i due piani |
-| `l` | **LUT via `0x32` più le tensioni** | 3 (+1) | `setPartialLut`, `_Init_Part 0x04` |
+| `l` | **LUT via `0x32` più le tensioni** | 2 | `setPartialLut`, `_Init_Part 0x04` |
 | `y` | quarto colore, livelli di sorgente | 2 | se `writeImageYellow` va implementata |
 | `q` | **bitmask degli stadi di `0x22`** | 2 (+2) | `_Update_Full`, la sequenza più corta che dipinge |
-| `m` | sweep del MUX | 0 | quali valori il registro accetta |
+| `m` | MUX: il controller resta vivo dopo la scrittura | 0 | esclude i valori che bloccano il chip; se il registro prende il valore lo dice il righello della sonda `0` |
 | `g` | banchi di waveform per temperatura | 4 | `busy_timeout`, `full_refresh_time` |
 | `o` | RAM ping-pong `0x37` in Mode 2 | 1 | `0x37` F[6] |
-| `u` | deep sleep | 3 | `hibernate`, e la famiglia del controller |
+| `u` | deep sleep | 1 | `hibernate` e `_initial_write` al risveglio: prova `0x01`, `0x03` e `0x11` e misura la ritenzione della RAM rileggendo da SDA un testo noto dopo il risveglio, senza refresh |
 | `r` | fase driver | 1 | il driver contro il silicio: con un controller solo compaiono i tile bassi e la metà inferiore di quello sulla giunzione |
 
-Totale: **30 refresh minimi** (~9 minuti di solo pannello), **41 in esaustivo** (~13 minuti), più
+Totale: **28 refresh minimi** (~9 minuti di solo pannello), **39 in esaustivo** (~12 minuti), più
 il tempo che ci si mette a guardare ogni schermata.
 
 Le tre sonde ridimensionate rispetto alla versione precedente non sono state indebolite: il MUX
@@ -173,8 +195,8 @@ marcato (dritto = la tacca bianca in alto e a destra, 8 righe nere sopra e 16 so
 
 | Stato del cablaggio | Sonde | Criterio |
 |---|---|---|
-| 1. sola coda lunga in J1 | `4`, `1`, `2`, `6` su J1, poi la fase driver `r` (1 refresh) | la banda **bassa** esce dritta; i tile ad angolo marcato dicono la specchiatura del master |
-| 2. coda corta sulla breakout, sola logica | `4`, `1`, `6` sul secondo connettore, BUSY con i due pull, poi la domanda sullo strap debole | il BUSY **sale dopo SWRESET** sul CS dello slave |
+| 1. sola coda lunga in J1 | `4`, `1`, `2`, `6`, `W` su J1, poi la fase driver `r` (1 refresh) | la banda **bassa** esce dritta; i tile ad angolo marcato dicono la specchiatura del master; `W` dà la waveform di fabbrica del master |
+| 2. coda corta sulla breakout, sola logica | `4`, `1`, `6`, `W` sul secondo connettore, BUSY con i due pull, poi la domanda sullo strap debole | il BUSY **sale dopo SWRESET** sul CS dello slave, oppure `W` rilegge il testo noto: un chip vivo anche col BUSY aperto |
 | 3. ponte cascade fatto | `b` (1 refresh), poi la fase driver in `ADDRESSING_CASCADE` | compaiono le **due** bande |
 | 4. ponte a due CS fatto | la fase driver in `ADDRESSING_DUAL_CS` | compaiono le **due** bande |
 
@@ -257,8 +279,9 @@ tensione al POR non è invece uscire dai default del chip.
 | `Config.h` | configurazione, persistenza in NVS, bersaglio del bus, limiti del silicio col riferimento al datasheet, input seriale, `waveformGuard()` |
 | `Report.h` | frame numerati, gate, registro delle misure, esiti delle caratteristiche (anche in NVS), log a tag |
 | `Graphics.h` | font 5×7, riquadro del numero, composizione delle righe. Non tocca SPI |
-| `Controller.h` | bus a 4 e 3 fili, init e candidate, refresh, registri, LUT. Non conosce le sonde |
+| `Controller.h` | bus a 4 e 3 fili, init e candidate, refresh, registri letti da SDA, LUT. Non conosce le sonde |
 | `ProbesElettriche.h` | le sonde che non spendono un refresh |
+| `ProbesLettura.h` | la sonda `W`: percorso di lettura, registri, waveform dell'OTP per banco, con la sua decodifica |
 | `ProbesFrame.h` | le sonde che dipingono un frame e lo fanno guardare |
 | `ProbesWaveform.h` | waveform, LUT, temperatura, sonno, secondo controller |
 | `ProbesDriver.h` | la fase che misura il driver invece del silicio |
@@ -352,7 +375,7 @@ esiti, quindi si può riaprire la sessione e rilanciare `t`.
 
 Il log finisce in `dual_panel_finder_<AAAAMMGG-hhmmss>.txt` nella cartella indicata da `-o`. Senza
 la porta come argomento lo script elenca quelle disponibili, Ctrl-C chiude il file. Usa solo la
-libreria standard ma gira su macOS, perchè si appoggia a `termios` e a `stty -f`.
+libreria standard ma gira su macOS, perchè si appoggia a `termios`.
 
 ## Nota sul pannello: il quarto colore
 

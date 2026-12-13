@@ -47,10 +47,15 @@ static int32_t showBandsAndBoxesFrame()
    * ogni writeImagePart del driver. Un quarto box accent dentro la banda 2, che
    * è nera: prova la stessa finestra sul piano 0x26.
    */
+  /**
+   * I box stanno a x = 0, 384, 768 e lasciano libere le colonne 832..959: lì il
+   * riquadro col numero, in alto a destra della banda 1, è largo fino a tre
+   * cifre (bx >= 840), e sopra il terzo box ne coprirebbe il bordo.
+   */
   const uint16_t bandH = cfg.gate / 4;
   writeBoxConst(0x24, 0,   8, 64, 64, 0x00);
-  writeBoxConst(0x24, 448, 8, 64, 64, 0x00);
-  writeBoxConst(0x24, 896, 8, 64, 64, 0x00);
+  writeBoxConst(0x24, 384, 8, 64, 64, 0x00);
+  writeBoxConst(0x24, 768, 8, 64, 64, 0x00);
   writeBoxConst(0x26, 224, bandH + 16, 64, 64, 0xFF);
   logLine("bande + 4 box scritti in %lu ms", (unsigned long)(millis() - t0));
 
@@ -317,10 +322,10 @@ static void probePartialProbe()
     return;
   }
 
-  // baseline bianca col pattern hardware: fondo su cui il nero si legge subito
-  Serial.println(F("\nbaseline: banda bianca col pattern, poi refresh pieno Mode 1"));
-  patternFill(0x47, 0xF7, "B/N   ");   // 0x24 tutto bianco
-  patternFill(0x46, 0x77, "accent");   // 0x26 spento: il refresh pieno lo legge come accent
+  // baseline bianca: fondo su cui il nero si legge subito
+  Serial.println(F("\nbaseline: banda bianca, poi refresh pieno Mode 1"));
+  riempiPiano(0x47, 0xF7, "B/N   ");   // 0x24 tutto bianco
+  riempiPiano(0x46, 0x77, "accent");   // 0x26 spento: il refresh pieno lo legge come accent
   if (runRefresh() < 0)
   {
     Serial.println(F("baseline non riuscita: sonda del partial d'area abbandonata"));
@@ -330,9 +335,8 @@ static void probePartialProbe()
   /**
    * Ora che la banda è bianca, 0x26 va portata a bianco: da questo punto non è
    * più l'accent ma il frame precedente, e deve contenere quello che si vede.
-   * Il pattern hardware lo fa senza spingere 46 KB sul bus.
    */
-  patternFill(0x46, 0xF7, "prec. ");
+  riempiPiano(0x46, 0xF7, "prec. ");
 
   logLine("trappola: fascia nera in 0x24 a y=%u..%u, fuori da ogni finestra di refresh",
                 (unsigned)AREA_TRAP_Y, (unsigned)(AREA_TRAP_Y + AREA_TRAP_H - 1));
@@ -424,11 +428,15 @@ static void probePartialProbe()
                          0, AREA_M1_Y, SRC, AREA_M1_H, 0x00,
                          AREA_NO_DIGIT, 0x00, 0xF4, cfg.timeoutMs);
 
-  // 0xFC e 0xF4 lasciano clock e analogico accesi: si spengono come fa _PowerOff
-  writeCommand(0x22);
-  writeData(0xC3);
-  writeCommand(0x20);
-  waitBusy(5000);
+  // 0xFC e 0xF4 lasciano clock e analogico accesi: si spengono come fa _PowerOff.
+  // In sola logica le passate non sono partite, e 0xC3 ha il bit analogico.
+  if (!logicOnly())
+  {
+    writeCommand(0x22);
+    writeData(0xC3);
+    writeCommand(0x20);
+    waitBusy(5000);
+  }
 
   reportAreaPasses();
 
@@ -496,8 +504,8 @@ static void probeDifferentialDeeper()
    * da muovere e la passata dovrebbe essere quasi istantanea.
    */
   Serial.println(F("\n-- 1a. differenza zero: 0x24 e 0x26 con lo stesso contenuto"));
-  patternFill(0x47, bwPatternFor(true), "B/N   ");
-  patternFill(0x46, bwPatternFor(true), "prec. ");
+  riempiPiano(0x47, bwPatternFor(true), "B/N   ");
+  riempiPiano(0x46, bwPatternFor(true), "prec. ");
   setRamWindow(0, 0, SRC, cfg.gate);
   /**
    * Il riquadro va scritto identico nei due piani: qui la misura È la differenza
@@ -527,7 +535,7 @@ static void probeDifferentialDeeper()
   if (cfg.esaustivo)
   {
     logLine("-- 1b. differenza massima: si inverte solo 0x24");
-    patternFill(0x47, bwPatternFor(false), "B/N   ");
+    riempiPiano(0x47, bwPatternFor(false), "B/N   ");
     setRamWindow(0, 0, SRC, cfg.gate);
     // Qui il riquadro normale va bene: i due piani sono già complementari
     // ovunque, e scriverlo complementare non cambia il fatto che ogni pixel
@@ -579,7 +587,7 @@ static void probeDifferentialDeeper()
   if (displaySenzaRicarica)
   {
     logLine("-- 3. solo display, senza ricarica di LUT e temperatura");
-    patternFill(0x47, bwPatternFor(true), "B/N   ");
+    riempiPiano(0x47, bwPatternFor(true), "B/N   ");
     const Frame f3 = frameCon("differenziale 3: 0xCF, solo display Mode 2", D_DIPINTO);
     writeStripeWithDigit(0x24, 0, fasciaH, bwByteFor(true), prenotaNumero(f3),
                          bwByteFor(false));
@@ -700,8 +708,8 @@ static void probeBwPolarity()
    * proprio la loro resa che questa sonda deve misurare, quindi assumerla qui
    * sarebbe circolare.
    */
-  patternFill(0x46, 0x77, "accent");
-  patternFill(0x47, 0xF7, "B/N   ");
+  riempiPiano(0x46, 0x77, "accent");
+  riempiPiano(0x47, 0xF7, "B/N   ");
   /**
    * Qui le due cifre sulle fasce sono ETICHETTE DI POSIZIONE, non numeri di
    * frame: le due fasce stanno nello stesso frame, e il confronto è fra loro.
@@ -736,6 +744,19 @@ static void probeBwPolarity()
 
   const Frame fPol1 = frame("polarità BW, frame 1: 0x21 al POR");
   const int32_t msPor = runRefresh(0xF7, "frame 1, 0x21 al POR", 0, &fPol1);
+  /**
+   * Il numero del frame 1 si prende adesso: la risposta sulla polarità riguarda
+   * lui, e dopo il frame 2 numeroDiRiga() direbbe il 2. Se il refresh non è
+   * partito sul vetro c'è ancora la schermata di prima, e una risposta sui
+   * colori delle fasce descriverebbe lei.
+   */
+  const uint8_t numeroPol1 = numeroDiRiga();
+  if (msPor < 0)
+  {
+    logLine("frame 1 non dipinto (%s): polarità non determinata, sonda interrotta",
+            testoEsitoNegativo(msPor));
+    return;
+  }
 
   look("quale delle due fasce e' BIANCA? la prima ha 0x24 pieno di 0xFF, la seconda di 0x00");
 
@@ -775,7 +796,7 @@ static void probeBwPolarity()
   if (rispostaBianca == 0 || rispostaBianca == 1)
   {
     cfg.bwPolarity = (rispostaBianca == 0) ? BW_DATASHEET : BW_INVERSE;
-    registraEsito(C_POLARITA, (int8_t)rispostaBianca, numeroDiRiga(), false);
+    registraEsito(C_POLARITA, (int8_t)rispostaBianca, numeroPol1, false);
     logLine("polarità determinata: %s", polaritaLabel());
     logLine("vale da adesso per ogni sonda di questa sessione: niente da");
     logLine("mettere nel sorgente e niente da ricompilare. Alla sessione");
@@ -826,6 +847,7 @@ static void probeIdentityFrames()
   /** Etichette dei frame: portano il numero della candidata, quindi durano. */
   static char etichetta[CAND_COUNT][48];
 
+  uint8_t ultimoIdent = 0;   // numero dell'ultimo frame di identificazione dipinto
   for (uint8_t c = 0; c < CAND_COUNT; ++c)
   {
     if (!candProbe[c].vivo)
@@ -838,6 +860,7 @@ static void probeIdentityFrames()
              "identificazione, candidata %u: %s", c + 1, CAND_LABEL[c]);
     const Frame f = frameCon(etichetta[c], D_META);
     identityMs[c] = showIdentityFrame(&f);
+    if (identityMs[c] >= 0) ultimoIdent = numeroDiRiga();
 
     look("il pattern e' comparso? righelli leggibili, angoli al posto giusto, nessuna corruzione nella meta' scritta al clock alto");
     logLine("candidata %u di init: %s", c + 1, CAND_LABEL[c]);
@@ -855,15 +878,17 @@ static void probeIdentityFrames()
    * risposta e la domanda sul verso non verrebbe mai posta.
    */
   chiudiFrame(nullptr);
-  if (esiti[C_META].risposta >= 0 && esiti[C_META].risposta <= 2)
-  {
-    const char* voci[8];
-    for (uint8_t i = 0; i < QUANTE_DI[C_MIRROR]; ++i)
-      voci[i] = VOCI_DI[C_MIRROR][i].risposta;
-    const int scelta = chiediScelta("  il verso della banda: che specchiature vedi?",
-                                    voci, QUANTE_DI[C_MIRROR], 0);
-    registraEsito(C_MIRROR, (int8_t)scelta, numeroDiRiga(), false);
-  }
+  /**
+   * La domanda si pone solo se l'ULTIMO frame di questa sonda ha dipinto, cioè
+   * se è il suo pattern a stare sul vetro: un esito di C_META riletto dalla NVS
+   * o lasciato da un'altra sonda non lo dice. Passa da
+   * chiediEsitoCaratteristica(), dove INVIO a vuoto vale "non l'ho guardata" e
+   * non registra una specchiatura che nessuno ha visto.
+   */
+  const int8_t meta = ultimoIdent ? rispostaFrame(ultimoIdent) : -1;
+  if (meta >= 0 && meta <= 2)
+    chiediEsitoCaratteristica(C_MIRROR, "il verso della banda: che specchiature vedi?",
+                              ultimoIdent);
 }
 
 /**
@@ -1036,8 +1061,8 @@ static void probeEntryMode()
   const uint16_t fasciaH = (uint16_t)(cfg.gate / 4);
 
   // fondo bianco su tutta la banda, così le quattro fasce si leggono da sole
-  patternFill(0x47, bwPatternFor(true), "FONDO BIANCO");
-  patternFill(0x46, 0x00,               "ACCENT SPENTO");
+  riempiPiano(0x47, bwPatternFor(true), "FONDO BIANCO");
+  riempiPiano(0x46, 0x77,               "ACCENT SPENTO");
 
   uint8_t row[ROW_BYTES];
   for (uint8_t k = 0; k < 4; ++k)

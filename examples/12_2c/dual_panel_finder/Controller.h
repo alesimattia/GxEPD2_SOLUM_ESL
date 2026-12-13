@@ -141,6 +141,26 @@ static int32_t waitBusyFall(uint32_t timeout_ms)
 }
 
 /**
+ * Porta il BUSY a riposo prima di una misura che lo usa come testimone: un BUSY
+ * rimasto alto da un comando precedente verrebbe letto come "il comando appena
+ * inviato è stato accettato", e si misurerebbe la coda dell'operazione
+ * precedente. Ritorna false quando il chiamante NON deve misurare. È
+ * ensureBusyLow() della suite del 9.7"; la usano runRefresh() e patternFill().
+ */
+static bool ensureBusyLow(const char* where)
+{
+  if (digitalRead(busyPin()) != BUSY_ACTIVE) return true;
+  const int32_t ms = waitBusyFall(3000);
+  if (ms < 0)
+  {
+    logLine("BUSY alto a 3000 ms prima di [%s]: niente da misurare", where);
+    return false;
+  }
+  logDetail("BUSY era alto prima di [%s]: attesi %ld ms", where, (long)ms);
+  return true;
+}
+
+/**
  * Attende che il controller prenda un comando e finisca: prima la salita del
  * BUSY entro BUSY_RISE_WINDOW_MS, poi la discesa. Ritorna i ms in cui il BUSY è
  * rimasto alto, BUSY_NEVER_ROSE se non è mai salito (il comando non è arrivato o
@@ -283,10 +303,71 @@ static int32_t probeSecondSwreset(const char* contesto)
 static uint16_t ramWinX = 0, ramWinY = 0, ramWinW = SRC, ramWinH = 384;
 
 /**
+ * Vero mentre il sensore di temperatura è forzato su esterno (0x18 = 0x48 più
+ * 0x1A): un refresh pieno in quello stato usa il banco della temperatura forzata
+ * e non vale come riferimento di durata a temperatura ambiente. Lo alza
+ * setForcedTemperature() in ProbesWaveform.h, lo abbassano
+ * restoreInternalTemperature() e lo SWRESET di initPanel().
+ */
+static bool temperaturaForzata = false;
+
+/**
+ * Entry mode presente nel controller: 0x03 dopo lo SWRESET (POR), poi quello
+ * scritto da scriviEntryMode(). Lo legge setRamWindow() per mettere il cursore
+ * all'estremo da cui il contatore parte: con un asse che decrementa, un cursore
+ * all'origine scriverebbe fuori dalla finestra.
+ */
+static uint8_t entryModeCorrente = 0x03;
+
+/** Scrive 0x11 e ne tiene traccia per setRamWindow(). */
+static void scriviEntryMode(uint8_t entryMode)
+{
+  writeCommand(0x11);
+  writeData(entryMode);
+  entryModeCorrente = entryMode;
+}
+
+/**
+ * Scrive finestra (0x44/0x45) e cursore (0x4E/0x4F) coerenti col verso dei
+ * contatori: con un asse che decrementa sia la finestra sia il cursore partono
+ * dall'estremo alto (per esempio X da 959 a 0, come l'init di fabbrica SOLUM con
+ * 0x11 = 0x02). Dichiarare la finestra crescente con il contatore che decrementa
+ * lascia le fasce vuote. È la logica di setRamWindow() della suite del 9.7"; la
+ * usano setRamWindow() e setRamWindowEntry().
+ */
+static void scriviFinestraVerso(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t entryMode)
+{
+  const bool xDown = (entryMode & 0x01) == 0x00;   // ID0 = 0 -> X decrementa
+  const bool yDown = (entryMode & 0x02) == 0x00;   // ID1 = 0 -> Y decrementa
+  const uint16_t xLow = x, xHigh = (uint16_t)(x + w - 1);
+  const uint16_t yLow = y, yHigh = (uint16_t)(y + h - 1);
+  const uint16_t xStart = xDown ? xHigh : xLow, xEnd = xDown ? xLow : xHigh;
+  const uint16_t yStart = yDown ? yHigh : yLow, yEnd = yDown ? yLow : yHigh;
+  writeCommand(0x44);
+  writeData(xStart % 256);
+  writeData(xStart / 256);
+  writeData(xEnd % 256);
+  writeData(xEnd / 256);
+  writeCommand(0x45);
+  writeData(yStart % 256);
+  writeData(yStart / 256);
+  writeData(yEnd % 256);
+  writeData(yEnd / 256);
+  writeCommand(0x4E);
+  writeData(xStart % 256);
+  writeData(xStart / 256);
+  writeCommand(0x4F);
+  writeData(yStart % 256);
+  writeData(yStart / 256);
+}
+
+/**
  * Imposta finestra e cursore. L'indirizzo X va in PIXEL e non in byte: §8.3 dà
  * XEA <= 3BFh, cioè 959, che è il conteggio delle source. Sul SSD1683, che
  * indirizza X in byte, la stessa sequenza vorrebbe x/8 — è una delle differenze
- * che rendono i driver delle due famiglie non interscambiabili.
+ * che rendono i driver delle due famiglie non interscambiabili. Finestra e
+ * cursore seguono il verso dell'entry mode corrente (entryModeCorrente), come in
+ * setRamWindowEntry(), ma senza riscrivere 0x11.
  */
 static void setRamWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
 {
@@ -294,22 +375,7 @@ static void setRamWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
   ramWinY = y;
   ramWinW = w;
   ramWinH = h;
-  writeCommand(0x44);
-  writeData(x % 256);
-  writeData(x / 256);
-  writeData((x + w - 1) % 256);
-  writeData((x + w - 1) / 256);
-  writeCommand(0x45);
-  writeData(y % 256);
-  writeData(y / 256);
-  writeData((y + h - 1) % 256);
-  writeData((y + h - 1) / 256);
-  writeCommand(0x4E);
-  writeData(x % 256);
-  writeData(x / 256);
-  writeCommand(0x4F);
-  writeData(y % 256);
-  writeData(y / 256);
+  scriviFinestraVerso(x, y, w, h, entryModeCorrente);
 }
 
 /**
@@ -330,35 +396,9 @@ static void setRamWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
 static void setRamWindowEntry(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                               uint8_t entryMode)
 {
-  const bool xDec = ((entryMode & 0x01) == 0x00);   // ID0 = 0 -> X decrementa
-  const bool yDec = ((entryMode & 0x02) == 0x00);   // ID1 = 0 -> Y decrementa
-
   ramWinX = x; ramWinY = y; ramWinW = w; ramWinH = h;
-
-  writeCommand(0x11);
-  writeData(entryMode);
-
-  // La finestra si dichiara sempre come start/end crescenti: sono i registri
-  // del CURSORE a dire da quale estremo il contatore parte.
-  writeCommand(0x44);
-  writeData(x % 256);
-  writeData(x / 256);
-  writeData((x + w - 1) % 256);
-  writeData((x + w - 1) / 256);
-  writeCommand(0x45);
-  writeData(y % 256);
-  writeData(y / 256);
-  writeData((y + h - 1) % 256);
-  writeData((y + h - 1) / 256);
-
-  const uint16_t cx = xDec ? (uint16_t)(x + w - 1) : x;
-  const uint16_t cy = yDec ? (uint16_t)(y + h - 1) : y;
-  writeCommand(0x4E);
-  writeData(cx % 256);
-  writeData(cx / 256);
-  writeCommand(0x4F);
-  writeData(cy % 256);
-  writeData(cy / 256);
+  scriviEntryMode(entryMode);
+  scriviFinestraVerso(x, y, w, h, entryMode);
 }
 
 static void pushBadgePiano(uint8_t plane, uint16_t bx, uint16_t by,
@@ -510,6 +550,8 @@ static int32_t initPanel(uint8_t cand, uint16_t mux)
   const uint32_t usReset = micros() - tReset;
 
   writeCommand(0x12);   // SWRESET
+  temperaturaForzata = false;   // lo SWRESET riporta 0x18 al sensore interno
+  entryModeCorrente  = 0x03;    // e 0x11 al POR
   const uint32_t tSw = millis();
   uint32_t riseMs = 0;
   bool rose = false;
@@ -559,8 +601,7 @@ static int32_t initPanel(uint8_t cand, uint16_t mux)
       writeData(0x01);
       writeCommand(0x18);   // sensore di temperatura interno
       writeData(0x80);
-      writeCommand(0x11);   // entry mode
-      writeData(cfg.entryMode);
+      scriviEntryMode(cfg.entryMode);
       writeReg21(1);
       break;
 
@@ -579,8 +620,7 @@ static int32_t initPanel(uint8_t cand, uint16_t mux)
       waitBusy(2000);
       writeSoftStart();
       writeMux(mux);
-      writeCommand(0x11);   // entry mode
-      writeData(cfg.entryMode);
+      scriviEntryMode(cfg.entryMode);
       setRamWindow(0, 0, SRC, cfg.gate);
       writeCommand(0x3C);   // border waveform
       writeData(0x01);
@@ -796,6 +836,36 @@ static uint32_t writePlane(uint8_t planeCommand, uint16_t gate,
   hspi.endTransaction();
   return millis() - t0;
 }
+
+/** Byte con cui composeRowConst() riempie ogni riga: lo imposta riempiPiano(). */
+static uint8_t g_fillByte = 0xFF;
+
+/** Compositore di riga costante, per riempiPiano(). */
+static void composeRowConst(int16_t, uint8_t* row, uint16_t)
+{
+  memset(row, g_fillByte, ROW_BYTES);
+}
+
+/**
+ * Porta un piano intero a un valore uniforme spingendolo sul bus, al posto del
+ * pattern hardware: su questo die 0x46/0x47 alzano il BUSY ma non riempiono la
+ * RAM, e il driver del 12.2" usa infatti il push. Prende gli stessi argomenti di
+ * patternFill(), così le sonde a frame passano dall'uno all'altro senza
+ * cambiare convenzione: il comando del pattern dice il piano (0x47 → 0x24,
+ * 0x46 → 0x26) e il bit 7 del parametro il valore dei bit in RAM, quindi 0xF7
+ * vale 0xFF, 0x77 e 0x00 valgono 0x00. Lascia la finestra RAM piena. Non
+ * registra una misura, perchè non è un comando del controller da cronometrare.
+ * Lo usano le sonde di ProbesFrame.h e ProbesWaveform.h.
+ */
+static int32_t riempiPiano(uint8_t patternCommand, uint8_t param, const char* label)
+{
+  const uint8_t plane = (patternCommand == 0x46) ? 0x26 : 0x24;
+  g_fillByte = (param & 0x80) ? 0xFF : 0x00;
+  const uint32_t ms = writePlane(plane, cfg.gate, composeRowConst);
+  logDetail("piano 0x%02X a 0x%02X (%s) in %lu ms", plane, g_fillByte, label,
+            (unsigned long)ms);
+  return (int32_t)ms;
+}
 // --- frame ----------------------------------------------------------
 
 /**
@@ -867,7 +937,7 @@ static void writeBoxConst(uint8_t planeCommand, uint16_t x, uint16_t y,
 
 /**
  * Frame delle finestre parziali: fondo bianco a larghezza piena, poi tre box
- * neri da 64x64 scritti uno per uno con la propria finestra, a x = 0, 448, 896,
+ * neri da 64x64 scritti uno per uno con la propria finestra, a x = 0, 384, 768,
  * e un quarto box accent a x = 224. Le posizioni sono equispaziate di proposito:
  * tre quadrati allineati e equidistanti dicono che l'addressing X funziona; se
  * scivolano, si sovrappongono o si smarginano, il difetto è nella finestra
@@ -916,8 +986,11 @@ static void writeStripeWithDigit(uint8_t planeCommand, uint16_t y, uint16_t h,
 
 /**
  * Attende la fine del refresh riportando le fasi: il BUSY che si rialza entro
- * 800 ms dice che il refresh procede in più passate, e l'attesa fra due fasi
- * NON entra nella durata riportata.
+ * 800 ms dice che il refresh procede in più passate. La durata riportata è la
+ * somma dei tratti col BUSY alto: nè l'attesa fra due fasi nè la finestra finale
+ * da 800 ms, che serve solo a escludere una fase successiva, ci entrano. Così la
+ * misura è confrontabile con quella del driver, che si ferma alla discesa del
+ * BUSY. Al timeout ritorna BUSY_STILL_HIGH.
  *
  * I progressivi stanno sotto logDetail: su un refresh da 19 s una riga ogni
  * 2,5 s sono otto righe che dicono "sta ancora andando", e servono solo quando
@@ -926,6 +999,7 @@ static void writeStripeWithDigit(uint8_t planeCommand, uint16_t y, uint16_t h,
 static int32_t waitRefresh(uint32_t timeout_ms)
 {
   const uint32_t t0 = millis();
+  uint32_t busyTotal = 0;
   int phase = 0;
   while (true)
   {
@@ -935,7 +1009,7 @@ static int32_t waitRefresh(uint32_t timeout_ms)
     while (digitalRead(busyPin()) == BUSY_ACTIVE)
     {
       if ((millis() - t0) > timeout_ms)
-        return -1;
+        return BUSY_STILL_HIGH;
       if ((millis() - tPhase) >= nextLog)
       {
         logDetail("fase %d in corso da %lu ms", phase,
@@ -949,6 +1023,7 @@ static int32_t waitRefresh(uint32_t timeout_ms)
         otherBusyMoved = true;
       delay(1);
     }
+    busyTotal += millis() - tPhase;
     logDetail("fase %d conclusa: BUSY alto per %lu ms", phase,
               (unsigned long)(millis() - tPhase));
     const uint32_t tIdle = millis();
@@ -968,7 +1043,7 @@ static int32_t waitRefresh(uint32_t timeout_ms)
   }
   if (phase > 1)
     verdict("refresh multi-fase: %d fasi", phase);
-  return (int32_t)(millis() - t0);
+  return (int32_t)busyTotal;
 }
 
 /**
@@ -1044,6 +1119,12 @@ static int32_t runRefresh(uint8_t updateSequence = 0xF7,
   }
 
   writeReg21(2);
+  if (!ensureBusyLow(caption))
+  {
+    measure(caption, updateSequence, REFRESH_NON_ESEGUITO);
+    annullaPrenotazione();
+    return REFRESH_NON_ESEGUITO;
+  }
   writeCommand(0x22);
   writeData(updateSequence);
   writeCommand(0x20);   // master activation
@@ -1077,9 +1158,10 @@ static int32_t runRefresh(uint8_t updateSequence = 0xF7,
    * sonda viene lanciata da sola dal menu quello sweep può non essere stato
    * eseguito, e senza riferimento metà dei confronti del report resta muta. Un
    * 0xF7 su finestra piena è un refresh pieno per definizione, quindi vale come
-   * riferimento; le sequenze ridotte e le passate su finestra no.
+   * riferimento; le sequenze ridotte, le passate su finestra e i refresh a
+   * temperatura forzata no.
    */
-  if (refreshMs <= 0 && ms > 0 && updateSequence == 0xF7
+  if (refreshMs <= 0 && ms > 0 && updateSequence == 0xF7 && !temperaturaForzata
       && ramWinW == SRC && ramWinH == cfg.gate)
   {
     refreshMs = ms;
@@ -1090,43 +1172,161 @@ static int32_t runRefresh(uint8_t updateSequence = 0xF7,
   return ms;
 }
 // --- registri in lettura --------------------------------------------
-/**
- * Clock ridotto per la lettura: in lettura il controller è molto più lento che
- * in scrittura.
- */
-static SPISettings spiReadSettings(2500000, MSBFIRST, SPI_MODE0);
+//
+// IL DATO ESCE DAL PIN SDA, non da GPIO12. Il FPC non porta una linea SDO, e il
+// datasheet (Table 6-1 nota 2: "SDI and SDO are connected to be SDA pin for
+// bi-directional data access") fa uscire i bit sullo stesso pin dell'ingresso
+// dati: sulla Waveshare è GPIO14, il MOSI. GPIO12, il MISO dichiarato a hspi, è
+// un pin fittizio e resta solo come controllo (RM_MISO). Dopo il comando, con D/C
+// alto, il controller pilota SDA dal primo clock: GPIO14 va messo in ingresso
+// PRIMA che D/C salga, e SCK va in bit-bang sotto i 2,5 MHz di targa.
 
-// Legge n byte dopo un comando. Stessa convenzione di panel_diagnostic.
+/**
+ * Modi di lettura, cioè le tre convenzioni pubblicate per lo stesso protocollo
+ * più il controllo. Quale vale su questo die lo trova la sonda W rileggendo un
+ * testo noto con 0x27.
+ */
+enum ReadMode : uint8_t
+{
+  RM_HELD_HIGH,   // CS basso per tutta la lettura, campione con SCK alto (OpenEPaperLink)
+  RM_HELD_LOW,    // CS basso, campione prima del fronte di salita (datasheet, FreeInk)
+  RM_TOGGLED,     // CS rialzato dopo il comando e riabbassato (LUT-playground)
+  RM_MISO,        // controllo: stesso protocollo, ma si legge GPIO12
+  RM_COUNT
+};
+
+/** Nome del modo di lettura per il log. Usata dalla sonda W (ProbesLettura.h). */
+static const char* readModeName(uint8_t m)
+{
+  switch (m)
+  {
+    case RM_HELD_HIGH: return "sda_cs_basso_campione_alto";
+    case RM_HELD_LOW:  return "sda_cs_basso_campione_basso";
+    case RM_TOGGLED:   return "sda_cs_ripreso";
+    default:           return "gpio12_controllo";
+  }
+}
+
+/**
+ * Legge n byte grezzi dopo il comando cmd, dal connettore bersaglio. Il comando
+ * parte con l'SPI hardware; poi il periferico si stacca dai pin, GPIO14 diventa
+ * ingresso e SCK va in bit-bang a ~400 kHz; alla fine il periferico si riaggancia
+ * come in preparaBanco().
+ *
+ * Solo il CS del bersaglio, mai csBoth: due controller sullo stesso SDA si
+ * contenderebbero la linea. Opcode nudo, senza cmdOffset: una lettura risponde
+ * al chip selezionato dal CS. A 3 fili non si legge: il frame di lettura a nove
+ * bit non è stato mai provato, e BS1 a GND tiene comunque il chip a 4 fili.
+ */
+static void readRaw(uint8_t cmd, uint8_t* out, uint16_t n, uint8_t mode)
+{
+  memset(out, 0, n);
+  if (cfg.busMode == BUS_3WIRE)
+  {
+    logLine("lettura di 0x%02X non eseguita: il bus è a 3 fili", cmd);
+    return;
+  }
+  const int cs = csPin();
+  hspi.beginTransaction(spiSettings);
+  digitalWrite(PIN_DC, LOW);
+  digitalWrite(cs, LOW);
+  hspi.transfer(cmd);
+  hspi.endTransaction();
+  hspi.end();
+  pinMode(PIN_MOSI, INPUT);
+  pinMode(PIN_MISO, INPUT);
+  pinMode(PIN_SCK, OUTPUT);
+  digitalWrite(PIN_SCK, LOW);
+  if (mode == RM_TOGGLED)
+  {
+    digitalWrite(cs, HIGH);
+    delayMicroseconds(2);
+    digitalWrite(cs, LOW);
+  }
+  digitalWrite(PIN_DC, HIGH);
+  delayMicroseconds(2);
+  const int in = (mode == RM_MISO) ? PIN_MISO : PIN_MOSI;
+  for (uint16_t i = 0; i < n; ++i)
+  {
+    uint8_t v = 0;
+    for (uint8_t b = 0; b < 8; ++b)
+    {
+      if (mode == RM_HELD_LOW)
+      {
+        delayMicroseconds(1);
+        v = (uint8_t)((v << 1) | (digitalRead(in) ? 1 : 0));
+        digitalWrite(PIN_SCK, HIGH);
+        delayMicroseconds(1);
+        digitalWrite(PIN_SCK, LOW);
+      }
+      else
+      {
+        digitalWrite(PIN_SCK, HIGH);
+        delayMicroseconds(1);
+        v = (uint8_t)((v << 1) | (digitalRead(in) ? 1 : 0));
+        digitalWrite(PIN_SCK, LOW);
+        delayMicroseconds(1);
+      }
+    }
+    out[i] = v;
+  }
+  digitalWrite(cs, HIGH);
+  hspi.begin(PIN_SCK, PIN_MISO, PIN_MOSI, PIN_CS);
+}
+
+/**
+ * Byte che parte dal bit bitOff del flusso letto (bit 0 = MSB del primo byte):
+ * la lettura può arrivare spostata di qualche bit. Usata anche dalla sonda W.
+ */
+static uint8_t byteAt(const uint8_t* raw, uint32_t bitOff)
+{
+  const uint32_t i = bitOff / 8;
+  const uint8_t sh = (uint8_t)(bitOff % 8);
+  if (sh == 0) return raw[i];
+  return (uint8_t)((raw[i] << sh) | (raw[i + 1] >> (8 - sh)));
+}
+
+/**
+ * Legge n byte (al più 25) di un registro senza byte dummy (0x2F, 0x2E, 0x1B,
+ * 0x2D) col modo e lo scostamento trovati dalla sonda W; prima di quella con
+ * RM_HELD_HIGH a scostamento 0, la convenzione di OpenEPaperLink.
+ */
 static void readRegister(uint8_t cmd, uint8_t* out, uint8_t n)
 {
-  writeCommand(cmd);
-  hspi.beginTransaction(spiReadSettings);
-  digitalWrite(PIN_DC, HIGH);
-  digitalWrite(csPin(), LOW);
+  uint8_t raw[32];
+  const uint8_t  mode = (readMode >= 0) ? (uint8_t)readMode : (uint8_t)RM_HELD_HIGH;
+  const uint32_t off  = (readMode >= 0) ? (uint32_t)regBitOff : 0;
+  readRaw(cmd, raw, (uint16_t)(n + 7), mode);
   for (uint8_t i = 0; i < n; ++i)
-    out[i] = hspi.transfer(0x00);
-  digitalWrite(csPin(), HIGH);
-  hspi.endTransaction();
+    out[i] = byteAt(raw, off + 8u * i);
 }
 
 /**
  * Tenta i tre registri in lettura. Lo status 0x2F ha un POR noto (0x01, chip
- * ID 01) e fa da prova di validità del percorso: se non torna, gli altri due
- * vengono dichiarati inattendibili invece di stampare numeri senza senso. I
- * suoi bit 5 e 4 sono i flag di HV Ready e VCI, cioè l'esito esplicito dei
- * rilevatori che la sezione precedente misura col BUSY.
+ * ID 01) e fa da prova di validità del percorso: se il chip ID non è 01 gli
+ * altri due vengono dichiarati inattendibili invece di stampare numeri senza
+ * senso, come fa readStatus() della suite del 9.7". I suoi bit 5 e 4 sono i flag
+ * di HV Ready e VCI, cioè l'esito esplicito dei rilevatori che la sezione
+ * precedente misura col BUSY.
  *
- * Sul FPC 24 pin del 9.7" la linea dati in uscita non c'è, quindi l'esito
- * atteso è "nessuna risposta"; su questa coda a 21 pin non si sa, e se invece
- * risponde il modulo si identifica senza ambiguità.
+ * La temperatura si legge dopo un load (0x22 = 0xB1 + 0x20, nessun bit
+ * analogico): senza, 0x1B restituisce il proprio valore di riposo 0x7FF, che non
+ * è una misura. Il valore è in complemento a due su 12 bit, e 0x0000 o 0xFFFF
+ * grezzi sono un bus muto, come in readStatusRegisters() di ProbesLettura.h.
+ *
+ * Se la sonda W non ha ancora trovato il percorso di lettura, il modo è quello
+ * di OpenEPaperLink: uno 0x2F non plausibile vuol dire allora "percorso da
+ * cercare con W", non "nessuna linea dati".
  */
 static void reportRegisters()
 {
   uint8_t st = 0xFF;
   readRegister(0x2F, &st, 1);
-  const bool plausible = (st != 0x00) && (st != 0xFF);
+  const bool plausible = (st != 0x00) && (st != 0xFF) && ((st & 0x03) == 0x01);
   Serial.printf("  status 0x2F         0x%02X  %s\n", st,
-                plausible ? "plausibile" : "NON plausibile: nessuna linea dati in lettura");
+                plausible ? "plausibile"
+                          : (readMode >= 0 ? "NON plausibile col percorso trovato dalla sonda W"
+                                           : "NON plausibile: percorso di lettura da cercare con la sonda W"));
   if (!plausible)
   {
     Serial.println(F("    -> 0x2E e 0x1B non vengono interpretati: senza 0x2F valido"));
@@ -1148,11 +1348,22 @@ static void reportRegisters()
     Serial.print((char)(id[i] >= 0x20 && id[i] < 0x7F ? id[i] : '.'));
   Serial.println(F("\""));
 
+  writeCommand(0x22);
+  writeData(0xB1);        // load temperature + load LUT, senza bit analogici
+  writeCommand(0x20);
+  if (waitBusy(2000) == BUSY_NEVER_ROSE) delay(20);
   uint8_t t[2] = { 0, 0 };
   readRegister(0x1B, t, sizeof(t));
-  const int16_t raw = (int16_t)(((uint16_t)t[0] << 4) | (t[1] >> 4));
-  Serial.printf("  temperatura 0x1B    raw 0x%03X = %d C\n",
-                (unsigned)(raw & 0x0FFF), (int)(raw / 16));
+  const uint16_t reg = ((uint16_t)t[0] << 8) | t[1];
+  int16_t value = (int16_t)(reg >> 4);
+  if (value & 0x0800) value = (int16_t)(value - 4096);
+  if (reg == 0x0000 || reg == 0xFFFF)
+    Serial.printf("  temperatura 0x1B    raw 0x%04X, non attendibile: bus muto\n", reg);
+  else if ((reg >> 4) == 0x7FF)
+    Serial.println(F("  temperatura 0x1B    raw 0x7FF, valore di riposo: il load non ha campionato"));
+  else
+    Serial.printf("  temperatura 0x1B    %.1f C (raw 0x%03X)\n", (double)value / 16.0,
+                  (unsigned)(reg >> 4));
 }
 /**
  * Riempie un piano col pattern hardware (0x47 per il B/N, 0x46 per l'accent):
@@ -1163,6 +1374,11 @@ static void reportRegisters()
  */
 static int32_t patternFill(uint8_t patternCommand, uint8_t value, const char* label)
 {
+  if (!ensureBusyLow(label))
+  {
+    measure(label, 0, BUSY_STILL_HIGH);
+    return BUSY_STILL_HIGH;
+  }
   writeCommand(patternCommand);
   writeData(value);
   const uint32_t tAct = millis();
@@ -1173,7 +1389,7 @@ static int32_t patternFill(uint8_t patternCommand, uint8_t value, const char* la
   }
   if (!rose)
   {
-    measure(label, 0, REFRESH_NON_ESEGUITO);
+    measure(label, 0, BUSY_NEVER_ROSE);
     logLine("pattern 0x%02X: BUSY non è salito, comando non accettato", patternCommand);
     return BUSY_NEVER_ROSE;
   }
@@ -1377,9 +1593,24 @@ static void loadWaveformLut(const uint8_t* lut, uint8_t border)
    */
   if (cfg.lutSwreset)
   {
+    const uint8_t  entry = entryModeCorrente;
+    const uint16_t wx = ramWinX, wy = ramWinY, ww = ramWinW, wh = ramWinH;
     writeCommand(0x12);
     const int32_t sw = waitBusy(1000);
     delay(200);
+    /**
+     * Lo SWRESET riporta al POR anche MUX, soft start, sensore di temperatura,
+     * entry mode e finestra RAM, non solo le tensioni: si riscrivono come li
+     * aveva lasciati l'init, così le due strade differiscono solo per come le
+     * tensioni tornano ai POR, che è il confronto della sonda.
+     */
+    temperaturaForzata = false;
+    writeSoftStart();
+    writeMux(g_mux);
+    writeCommand(0x18);
+    writeData(0x80);
+    scriviEntryMode(entry);
+    setRamWindow(wx, wy, ww, wh);
     if (sw < 0)
       logDetail("SWRESET prima del carico: tensioni ai POR senza scriverle, BUSY non salito o fisso alto");
     else
@@ -1432,7 +1663,7 @@ static int32_t powerOnExplicit()
   if (logicOnly())
   {
     logLine("modalità sola logica: power on 0x22 = 0xC0 + 0x20 NON eseguito");
-    return BUSY_NEVER_ROSE;
+    return BUSY_NON_MISURATO;
   }
   writeCommand(0x22);
   writeData(0xC0);
@@ -1453,7 +1684,7 @@ static int32_t powerOffExplicit()
   if (logicOnly())
   {
     logLine("modalità sola logica: power off 0x22 = 0xC3 + 0x20 NON eseguito");
-    return BUSY_NEVER_ROSE;
+    return BUSY_NON_MISURATO;
   }
   writeCommand(0x22);
   writeData(0xC3);

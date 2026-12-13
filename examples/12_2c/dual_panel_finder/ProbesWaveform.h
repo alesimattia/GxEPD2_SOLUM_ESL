@@ -113,13 +113,13 @@ static void probePartialLut()
     /**
      * Reset più init a ogni variante: il SWRESET rimette in RAM le LUT
      * dell'OTP, quindi ognuna parte dallo stesso stato e la LUT custom
-     * dell'iterazione precedente non sopravvive per sbaglio. Il pattern
-     * ricarica i due piani, che il reset ha azzerato.
+     * dell'iterazione precedente non sopravvive per sbaglio. Il push ricarica
+     * i due piani dopo il reset.
      */
     resetPanel();
     initPanel(CAND_DRIVER, cfg.gate);
     forceRamOptionsNormal();
-    patternFill(0x47, bwPatternFor(true), "B/N   ");
+    riempiPiano(0x47, bwPatternFor(true), "B/N   ");
 
     /**
      * 0x26 secondo il Display Mode della passata, e non è un dettaglio.
@@ -131,7 +131,7 @@ static void probePartialLut()
      * non dipingerebbero niente e la misura sarebbe muta per costruzione.
      */
     const bool mode2 = (t.sequence & 0x08) != 0;
-    patternFill(0x46, mode2 ? bwPatternFor(true) : 0x77,
+    riempiPiano(0x46, mode2 ? bwPatternFor(true) : 0x77,
                 mode2 ? "prec. " : "accent");
 
     /**
@@ -231,8 +231,8 @@ static void probeFourthColorLevels()
    * non verrebbe pilotato. Disegnato adesso, con la waveform dell'OTP, resta sul
    * vetro perchè la passata dei livelli non tocca quei pixel.
    */
-  patternFill(0x47, 0xF7, "B/N   ");
-  patternFill(0x46, 0x77, "accent");
+  riempiPiano(0x47, 0xF7, "B/N   ");
+  riempiPiano(0x46, 0x77, "accent");
   const Frame fFondo = frame("livelli: fondo bianco, con la waveform dell'OTP");
   if (runRefresh(0xF7, "una ventina di secondi", 0, &fFondo) < 0)
   {
@@ -251,8 +251,8 @@ static void probeFourthColorLevels()
    * Con LUT0 e LUT1 a zero nessun pixel bianco o nero viene pilotato, quindi
    * qualunque cosa si veda viene dalle due LUT dell'accent.
    */
-  patternFill(0x46, 0xF7, "accent");                          // accent = 1 ovunque
-  patternFill(0x47, 0xF7, "B/N   ");                          // BW = 1 ovunque
+  riempiPiano(0x46, 0xF7, "accent");                          // accent = 1 ovunque
+  riempiPiano(0x47, 0xF7, "B/N   ");                          // BW = 1 ovunque
   writeBoxConst(0x24, 0, LEVELS_SPLIT, SRC,
                 (uint16_t)(cfg.gate - LEVELS_SPLIT), 0x00);  // metà bassa: BW = 0
 
@@ -337,6 +337,7 @@ static void setForcedTemperature(int16_t degC)
   writeCommand(0x1A);
   writeData((uint8_t)((raw >> 4) & 0xFF));
   writeData((uint8_t)((raw << 4) & 0xF0));
+  temperaturaForzata = true;
 }
 
 /** Rimette il sensore interno, che è quello che il driver usa. */
@@ -344,6 +345,7 @@ static void restoreInternalTemperature()
 {
   writeCommand(0x18);
   writeData(0x80);
+  temperaturaForzata = false;
 }
 
 /**
@@ -418,8 +420,8 @@ static void probeTemperatureBanks()
     initPanel(CAND_DRIVER, cfg.gate);
     forceRamOptionsNormal();
     setForcedTemperature(degC);
-    patternFill(0x47, bwPatternFor(true), "B/N   ");
-    patternFill(0x46, 0x77, "accent");
+    riempiPiano(0x47, bwPatternFor(true), "B/N   ");
+    riempiPiano(0x46, 0x77, "accent");
 
     if (digit)
     {
@@ -550,8 +552,8 @@ static void probePingPong()
    * dipinge è lei a stabilire entrambi. 0x26 fa da frame precedente e riceve
    * il fondo nero, cioè quello che il frame nuovo sostituisce.
    */
-  patternFill(0x47, bwPatternFor(false), "B/N   ");
-  patternFill(0x46, bwPatternFor(false), "prec. ");
+  riempiPiano(0x47, bwPatternFor(false), "B/N   ");
+  riempiPiano(0x46, bwPatternFor(false), "prec. ");
 
   /**
    * 0x37, dieci byte, e il layout conta perchè la versione precedente di questa
@@ -631,6 +633,11 @@ static void probePingPong()
  */
 static bool deepSleepIgnoresCommands(uint32_t window_ms)
 {
+  if (logicOnly())
+  {
+    logLine("sola logica: la prova di sordità manda 0x22 = 0xF7 + 0x20 e non si esegue");
+    return false;
+  }
   const bool busyAlto = (digitalRead(busyPin()) == BUSY_ACTIVE);
   Serial.printf("   prova di sordità: BUSY %s, si manda pattern nero + refresh\n",
                 busyAlto ? "alto" : "basso");
@@ -662,7 +669,11 @@ static bool deepSleepIgnoresCommands(uint32_t window_ms)
     {
       // ha preso il comando: si attende la fine per non lasciare il pannello a metà
       const int32_t ms = waitBusyFall(window_ms);
-      logLine("BUSY salito e refresh durato %ld ms: NON dorme", (long)ms);
+      if (ms >= 0)
+        logLine("BUSY salito e refresh durato %ld ms: NON dorme", (long)ms);
+      else
+        logLine("BUSY salito e %s dopo %lu ms: NON dorme", testoEsitoNegativo(ms),
+                (unsigned long)window_ms);
       return false;
     }
     delay(1);
@@ -671,25 +682,65 @@ static bool deepSleepIgnoresCommands(uint32_t window_ms)
   return true;
 }
 
+static bool findReadPath();   // ProbesLettura.h, la sonda W
+
+/**
+ * Testo noto della prova di ritenzione, diverso per ogni parametro di 0x10: un
+ * testo rimasto in RAM dalla passata precedente non deve passare per ritenuto.
+ */
+static void testoRitenzione(uint8_t param, uint8_t* pat)
+{
+  for (uint8_t i = 0; i < 16; ++i)
+    pat[i] = (uint8_t)((0xA5 ^ (uint8_t)(i * 37)) + param);
+}
+
+/** Scrive il testo noto nei primi 16 byte della riga 0 di 0x24, a push SPI. */
+static void scriviTestoRitenzione(const uint8_t* pat)
+{
+  scriviEntryMode(0x03);   // X e Y crescenti, come findReadPath()
+  setRamWindow(0, 0, 128, 1);
+  writeCommand(0x24);
+  for (uint8_t i = 0; i < 16; ++i) writeData(pat[i]);
+}
+
+/**
+ * Rilegge la riga 0 di 0x24 da SDA, col modo e lo scostamento trovati da
+ * findReadPath(), e dice se il testo noto c'è ancora tutto.
+ */
+static bool testoRitenzioneTrovato(const uint8_t* pat)
+{
+  uint8_t raw[24];
+  scriviEntryMode(0x03);
+  setRamWindow(0, 0, 128, 1);
+  writeCommand(0x41);   // 0x27 legge 0x24
+  writeData(0x00);
+  readRaw(0x27, raw, sizeof(raw), (uint8_t)readMode);
+  for (uint8_t i = 0; i < 16; ++i)
+    if (byteAt(raw, (uint32_t)ramBitOff + 8u * i) != pat[i]) return false;
+  return true;
+}
+
 /**
  * Sonda del deep sleep: non "quale parametro alza il BUSY", che è solo un
- * livello su un pin, ma se il controller si addormenta davvero e se poi si
- * risveglia e torna a stampare. Un deep sleep da cui non si torna non è un
- * risparmio, è una banda morta fino al power cycle.
+ * livello su un pin, ma se il controller si addormenta davvero, se la RAM
+ * sopravvive al sonno e se poi si risveglia e torna a stampare. Un deep sleep da
+ * cui non si torna non è un risparmio, è una banda morta fino al power cycle.
  *
- * Il datasheet SSD1677 definisce per 0x10 solo A[1:0] = 00 (normale) e 11, cioè
- * 0x03, e dà il BUSY alto in deep sleep; 0x11 ha A[1:0] = 01, che nella tabella
- * non c'è ed è il valore del driver stock 1160c. Quale dei due il modulo
- * accetti decide il byte che hibernate() deve mandare.
+ * Prova i tre parametri di SLEEP_PARAMS come la suite del 9.7", ognuno da reset
+ * più init. La RAM la misura invece di dedurla dal datasheet: prima del sonno un
+ * testo noto in 0x24, dopo un sonno lungo quanto la finestra del multimetro e
+ * il risveglio (reset più SWRESET, CAND_MINIMAL, che non scrive la RAM) lo si
+ * rilegge da SDA. Un controllo senza sonno dice prima se
+ * reset e SWRESET da soli conservano la RAM: se non la conservano la prova non
+ * distingue, e lo dichiara. Nessuna di queste passate spende un refresh.
  *
- * In ordine: prova i due parametri, ognuno da reset più init perchè dal deep
- * sleep non si esce altrimenti e senza ripartire da sveglio la seconda misura
- * leggerebbe la coda della prima; sul parametro scelto manda da addormentato un
- * refresh intero e guarda il BUSY più a lungo di quanto un refresh duri; lascia
- * una finestra ferma per il multimetro, che è l'unica prova del risparmio;
- * cronometra il risveglio e stampa una banda nera, che o arriva o no; e infine
- * riaddormenta, così il test finisce nello stato in cui hibernate() lascerebbe
- * il pannello.
+ * Poi, sul parametro scelto (0x03 se dorme, perchè è quello del datasheet),
+ * manda da addormentato un refresh intero e guarda il BUSY più a lungo di quanto
+ * un refresh duri; lascia una finestra ferma per il multimetro, l'unica prova
+ * del risparmio; cronometra il risveglio, stampa una banda nera, che o arriva o
+ * no, e infine riaddormenta, così il test finisce nello stato in cui hibernate()
+ * lascerebbe il pannello. In sola logica quelle tre prove mandano un 0x22
+ * analogico e si saltano.
  *
  * QUESTA SONDA VEDE UN SOLO CONTROLLER: il CS dell'altra coda resta alto, quindi
  * l'altro non riceve mai 0x10 e resta sveglio. Nel driver hibernate() deve
@@ -697,7 +748,7 @@ static bool deepSleepIgnoresCommands(uint32_t window_ms)
  */
 static void probeDeepSleep()
 {
-  Serial.println(F("\ndeep sleep: si addormenta, e soprattutto si sveglia?"));
+  Serial.println(F("\ndeep sleep: si addormenta, la RAM sopravvive, e si sveglia?"));
 
   /**
    * Il gate va chiuso qui a mano: la prova della sordità manda 0x22 e 0x20 a
@@ -710,107 +761,150 @@ static void probeDeepSleep()
   // finestra di attesa più lunga di un refresh pieno, che è il metro della prova
   const uint32_t finestra = (uint32_t)(refreshMs > 0 ? refreshMs : 20000) + 8000;
 
-  static const uint8_t PARAM[2] = { 0x03, 0x11 };
-  static const char* PARAM_DESC[2] =
+  // --- percorso di lettura e controllo senza sonno ---
+  bool lettura = (readMode >= 0);
+  if (!lettura)
   {
-    "A[1:0]=11, l'unico valore che il datasheet definisce",
-    "A[1:0]=01, fuori tabella sul 1677: e' il Mode 1 del SSD1683"
-  };
-  bool candidato[2] = { false, false };
+    logLine("percorso di lettura da SDA non ancora cercato: lo cerco come fa la sonda W");
+    lettura = findReadPath();
+  }
+  bool ritenzioneMisurabile = false;
+  if (lettura)
+  {
+    uint8_t pat[16];
+    testoRitenzione(0x00, pat);
+    initPanel(CAND_MINIMAL, MUX_NOT_WRITTEN);
+    scriviTestoRitenzione(pat);
+    initPanel(CAND_MINIMAL, MUX_NOT_WRITTEN);
+    ritenzioneMisurabile = testoRitenzioneTrovato(pat);
+    if (ritenzioneMisurabile)
+      verdict("controllo: reset più SWRESET senza sonno conservano la RAM, quindi la prova dopo il sonno distingue");
+    else
+      verdict("controllo: il testo noto non sopravvive nemmeno a reset più SWRESET senza sonno: la ritenzione dopo il sonno non si misura così");
+  }
+  else
+    logLine("nessun percorso di lettura: la ritenzione della RAM resta non misurata");
 
-  for (uint8_t k = 0; k < 2; ++k)
+  /**
+   * La prova rapida del sonno usa il pattern 0x47 come comando che alza il BUSY:
+   * su questo die lo alza per qualche ms anche se non riempie la RAM. Si misura
+   * qui da sveglio, perchè patternMs47 vale -1 sia se la sonda 1 non è stata
+   * lanciata sia se il BUSY non è salito, e solo il secondo caso dice che la
+   * prova rapida non può decidere.
+   */
+  initPanel(CAND_MINIMAL, MUX_NOT_WRITTEN);
+  const bool patternAlzaBusy = (patternFill(0x47, 0x77, "PATTERN DA SVEGLIO") >= 0);
+
+  // --- i parametri, uno per uno ---
+  for (uint8_t k = 0; k < SLEEP_PARAMS_N; ++k)
   {
-    Serial.printf("\n-- 0x10 = 0x%02X  (%s)\n", PARAM[k], PARAM_DESC[k]);
+    const uint8_t param = SLEEP_PARAMS[k];
+    Serial.printf("\n-- 0x10 = 0x%02X\n", param);
+    uint8_t pat[16];
+    testoRitenzione(param, pat);
     // reset hardware più init: si riparte svegli e da uno stato noto
-    initPanel(CAND_DRIVER, cfg.gate);
+    initPanel(CAND_MINIMAL, MUX_NOT_WRITTEN);
+    if (ritenzioneMisurabile) scriviTestoRitenzione(pat);
     writeCommand(0x10);
-    writeData(PARAM[k]);
+    writeData(param);
     delay(50);
 
     const bool busyAlto = (digitalRead(busyPin()) == BUSY_ACTIVE);
-    if (PARAM[k] == 0x03)
-      sleepBusy03 = busyAlto;
-    else
-      sleepBusy11 = busyAlto;
     Serial.printf("   BUSY dopo il comando: %s\n",
                   busyAlto ? "ALTO, come il datasheet descrive il deep sleep"
                            : "basso, che il datasheet non prevede per il deep sleep");
 
     if (busyAlto)
     {
-      candidato[k] = true;
+      sleepDorme[k] = 1;
       logLine("livello compatibile col deep sleep, ma un pin non cablato fa lo stesso: la conferma arriva dalla prova lunga più sotto");
-      continue;
     }
-
-    /**
-     * Col BUSY basso la prova costa poco: da sveglio il pattern hardware lo
-     * alza entro qualche decina di ms, e se non lo alza i comandi non arrivano.
-     *
-     * Vale però solo dove il pattern è supportato, e la prova di vita fatta a
-     * inizio test lo dice: senza quel comando un BUSY fermo non distingue
-     * "dorme" da "il comando non esiste", e prenderlo per sonno sarebbe un
-     * falso positivo. In quel caso si rimanda alla prova decisiva, che usa la
-     * master activation e quella un controller vivo la esegue sempre.
-     */
-    if (patternMs47 < 0)
+    else if (!patternAlzaBusy)
     {
-      candidato[k] = true;
-      verdict("il pattern hardware non è supportato su questo pannello: la prova rapida non decide, risponde la prova lunga più sotto");
-      continue;
-    }
-    writeCommand(0x47);
-    writeData(0x77);
-    const uint32_t t0 = millis();
-    bool reagisce = false;
-    while ((millis() - t0) < 300)
-    {
-      if (digitalRead(busyPin()) == BUSY_ACTIVE) { reagisce = true; break; }
-      delay(1);
-    }
-    if (reagisce)
-    {
-      const int32_t ms = waitBusyFall(5000);
-      verdict("il pattern ha alzato il BUSY per %ld ms: il controller esegue ancora, NON dorme", (long)ms);
+      /**
+       * Col BUSY basso la prova costa poco: da sveglio il pattern hardware alza
+       * il BUSY entro qualche ms anche dove non riempie la RAM. Vale però solo
+       * se la prova di vita lo ha visto alzarlo: senza, un BUSY fermo non
+       * distingue "dorme" da "il comando non esiste".
+       */
+      sleepDorme[k] = 1;
+      verdict("il pattern hardware non alza il BUSY su questo pannello: la prova rapida non decide, risponde la prova lunga più sotto");
     }
     else
     {
-      candidato[k] = true;
-      verdict("il pattern non ha alzato il BUSY: i comandi non arrivano più, dorme");
+      writeCommand(0x47);
+      writeData(0x77);
+      const uint32_t t0 = millis();
+      bool reagisce = false;
+      while ((millis() - t0) < 300)
+      {
+        if (digitalRead(busyPin()) == BUSY_ACTIVE) { reagisce = true; break; }
+        delay(1);
+      }
+      if (reagisce)
+      {
+        const int32_t ms = waitBusyFall(5000);
+        sleepDorme[k] = 0;
+        if (ms >= 0)
+          verdict("il pattern ha alzato il BUSY per %ld ms: il controller esegue ancora, NON dorme", (long)ms);
+        else
+          verdict("il pattern ha alzato il BUSY, %s: il controller esegue ancora, NON dorme",
+                  testoEsitoNegativo(ms));
+      }
+      else
+      {
+        sleepDorme[k] = 1;
+        verdict("il pattern non ha alzato il BUSY: i comandi non arrivano più, dorme");
+      }
+    }
+
+    if (sleepDorme[k] == 1 && ritenzioneMisurabile)
+    {
+      /**
+       * Il sonno deve durare quanto quello vero: una SRAM senza alimentazione
+       * conserva i dati per un po' prima di perderli, e rileggerla dopo pochi
+       * ms darebbe "ritenuta" anche al Mode 2, che il datasheet dà come "cannot
+       * retain RAM data" e che su questo vetro, dopo un sonno lungo, ha dato
+       * pixel casuali. Si usa la finestra del multimetro, almeno 5 s.
+       */
+      const uint32_t sonno = (cfg.sleepMs > 5000) ? cfg.sleepMs : 5000;
+      logLine("addormentato per %lu s prima della rilettura", (unsigned long)(sonno / 1000));
+      delay(sonno);
+      initPanel(CAND_MINIMAL, MUX_NOT_WRITTEN);   // risveglio senza scrivere la RAM
+      sleepRam[k] = testoRitenzioneTrovato(pat) ? 1 : 0;
+      verdict("0x10 = 0x%02X: RAM %s al risveglio (riletta da SDA)", param,
+              sleepRam[k] ? "RITENUTA" : "persa");
     }
   }
 
-  // si preferisce 0x03, che è il valore del datasheet, se entrambi sono plausibili
+  // si preferisce 0x03, che è il valore del datasheet, se dorme
   int scelto = -1;
-  for (uint8_t k = 0; k < 2; ++k)
-  {
-    if (candidato[k]) { scelto = k; break; }
-  }
+  for (uint8_t k = 0; k < SLEEP_PARAMS_N; ++k)
+    if (SLEEP_PARAMS[k] == 0x03 && sleepDorme[k] == 1) scelto = k;
+  for (uint8_t k = 0; k < SLEEP_PARAMS_N && scelto < 0; ++k)
+    if (sleepDorme[k] == 1) scelto = k;
   if (scelto < 0)
   {
-    logLine("nessuno dei due parametri addormenta il controller: hibernate() sarebbe un rischio senza guadagno, misura la corrente");
+    logLine("nessun parametro addormenta il controller: hibernate() sarebbe un rischio senza guadagno, misura la corrente");
     sleepParamOk = 0x00;
     return;
   }
-  sleepParamOk = PARAM[scelto];
+  sleepParamOk = SLEEP_PARAMS[scelto];
   logLine("parametro scelto per il resto della sonda: 0x10 = 0x%02X", sleepParamOk);
   /**
-   * Il code point A[1:0] = 01 NON esiste sul SSD1677: il datasheet dà per 0x10
-   * solo 00 (Normal) e 11 (Enter Deep Sleep). Sul SSD1683 invece è il Deep
-   * Sleep Mode 1, quello che "Retain RAM data but cannot access the RAM". Se il
-   * controller si addormenta con quel valore, questo die NON è una Rev 1.0 —
-   * ed è lo stesso indizio che dà il secondo byte di 0x21, che l'init di
-   * fabbrica SOLUM manda e che la Rev 1.0 non definisce.
-   *
-   * Ha una conseguenza diretta sul driver: se esiste il Mode 1, la RAM immagine
-   * sopravvive al sonno e il riarmo di _initial_write al risveglio è inutile;
-   * col solo Mode 2 è invece necessario, perchè la tabella elettrica dà
-   * "Cannot retain RAM data".
+   * Il code point A[1:0] = 01 NON esiste sul SSD1677 Rev 1.0, che per 0x10 dà
+   * solo 00 e 11: è il Deep Sleep Mode 1 del SSD1683. Se 0x01 addormenta il
+   * controller, è un indizio che il die non sia una Rev 1.0, come il secondo
+   * byte di 0x21 che l'init di fabbrica SOLUM manda.
    */
-  if ((sleepParamOk & 0x03) == 0x01)
-    verdict("0x10 A[1:0]=01 accettato, come sul 9.7\": il die si comporta da SSD1683 e col Mode 1 la RAM sopravvive");
-  else
-    verdict("solo A[1:0]=11: il deep sleep non ritiene la RAM, _initial_write va riarmato al risveglio");
+  if (sleepDorme[0] == 1)
+    verdict("0x10 = 0x01 addormenta il controller: indizio di un die SSD1683, il Mode 1 non esiste sul 1677 Rev 1.0");
+
+  if (logicOnly())
+  {
+    logLine("sola logica: la prova lunga, il refresh di prova e il riaddormento mandano un 0x22 analogico e non si eseguono");
+    return;
+  }
 
   // prova decisiva sul parametro scelto, ripartendo da sveglio
   Serial.println(F("\n-- prova decisiva: da addormentato, un refresh intero viene eseguito?"));
@@ -854,8 +948,8 @@ static void probeDeepSleep()
    * fosse prima, quindi se arriva il ciclo dormi / svegliati / stampa funziona
    * per intero, che è la sola cosa che il firmware deve sapere.
    */
-  patternFill(0x47, 0x77, "B/N   ");   // piano B/N tutto nero
-  patternFill(0x46, 0x77, "accent");   // accent spento
+  riempiPiano(0x47, bwPatternFor(false), "B/N   ");   // piano B/N tutto nero
+  riempiPiano(0x46, 0x77, "accent");   // accent spento
   const Frame fSleep = frameCon("deep sleep: refresh di prova dopo il risveglio", D_DIPINTO);
   wakeRefreshMs = runRefresh(0xF7, "refresh di prova dopo il risveglio, una ventina di secondi",
                              0, &fSleep);
@@ -1103,8 +1197,8 @@ static void probeSeq22()
   }
 
   initPanel(CAND_DRIVER, cfg.gate);
-  patternFill(0x47, bwPatternFor(true), "FONDO BIANCO");
-  patternFill(0x46, 0x00,               "ACCENT SPENTO");
+  riempiPiano(0x47, bwPatternFor(true), "FONDO BIANCO");
+  riempiPiano(0x46, 0x77,               "ACCENT SPENTO");
 
   static char didascalie[4][48];
   for (uint8_t k = 0; k < N; ++k)

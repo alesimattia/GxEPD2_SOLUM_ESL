@@ -730,7 +730,7 @@ details>*+*{margin-top:8px}
           <p><b>Attivazione sincrona:</b> <code>0x22</code> e <code>0x20</code> con i due CS bassi insieme, altrimenti le scariche di fine update di un chip agiscono sui rail dell'altro. Il driver in <code>ADDRESSING_DUAL_CS</code> (default) lo fa già (<code>_writeCommandAll</code>): resta un requisito per qualunque altro codice.</p>
           <p>Firmware: <code>SECOND_CONTROLLER_CASCADE = false</code>, <code>PIN_CS_S = 32</code>, <code>PIN_BUSY_S = 22</code>.</p></div>
         <div class="card"><h3>Cascade (nessuna risposta in fase 1)</h3><p>M/S# a VSS, VDDIO comune. Ponte di VDD (18), VGH (21), VGL (23), VSH1 (20), VSH2 (5), VSL (22) e VCOM (24), più CL. Si procede dopo la 2a, un rail alla volta e con baseline fra uno e l'altro: prima VCOM, VSH1, VSH2 e VSL, per ultimi VGH e VGL. Condensatori locali da 100 nF-1 µF vicino alla breakout anche qui, per la lunghezza dei fili.</p>
-          <p>Firmware: <code>SECOND_CONTROLLER_CASCADE = true</code> in <code>Layout_122c.h</code>, che porta anche CS e BUSY dello slave a -1: il pad 12 della coda corta va a GPIO15 (J4-16), insieme al master, e il pad 9 resta aperto. Il driver imposta <code>setAddressingMode(ADDRESSING_CASCADE)</code>.</p></div>
+          <p>Firmware: <code>SECOND_CONTROLLER_CASCADE = true</code> in <code>Layout_122c.h</code>, che porta anche CS e BUSY dello slave a -1: il pad 12 della coda corta va a GPIO15 (J4-16), insieme al master, e il pad 9 resta aperto. <code>makePanel()</code> chiama <code>setAddressingMode(ADDRESSING_CASCADE)</code> sul driver prima di <code>init()</code>.</p></div>
       </div>
     </li>
   </ol>
@@ -755,7 +755,7 @@ details>*+*{margin-top:8px}
         <li>Alimentazione 5 V esterna da 1-2 A e 100-220 µF di bulk su EPD_3.3V vicino a J1: il budget dell'USB è stretto col booster in refresh.</li>
       </ul></div>
     <div class="card"><h3>Firmware</h3>
-      <p><code>Layout_122c.h</code> imposta già lo SPI a 4 MHz (<code>SPI_CLOCK_HZ = 4000000</code>) per i fili volanti e il reset a 10 ms (<code>RESET_DURATION_MS = 10</code>), il valore con cui il 12.2" è stato provato.</p>
+      <p>Il firmware apre il bus a 10 MHz e resetta con un impulso da 2 ms (<code>initDisplay()</code> nel <code>.ino</code>, comune ai due pannelli); la sonda <code>6</code> ha misurato che 2 ms bastano. Coi fili volanti, se i dati arrivano sporchi, si abbassa il clock in quella chiamata a <code>beginBus()</code>: le sonde dello sketch girano già a 4 MHz.</p>
       <p><b>Banco:</b> per le prove di ricablaggio metti <code>#define DISPLAY_SKIP_UNCHANGED 0</code> nel <code>.ino</code>: con 1 un frame uguale al precedente non viene ridipinto e dopo un ricablaggio non vedresti niente. Rimettilo a 1 a prove finite.</p></div>
   </div>
 </section>

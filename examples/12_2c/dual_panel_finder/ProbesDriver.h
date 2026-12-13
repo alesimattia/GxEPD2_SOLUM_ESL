@@ -70,6 +70,22 @@ static const uint8_t TILE[64 * 8] PROGMEM = {
 };
 
 /**
+ * Istante in cui il gate del driver ha restituito il controllo, 0 se nella
+ * passata non è scattato: la durata del refresh parte da qui, così il tempo che
+ * l'operatore passa a guardare la schermata precedente non entra nella misura.
+ */
+static uint32_t driverGateMs = 0;
+
+/**
+ * Durata sotto la quale un refresh pieno del driver non è stato eseguito: il
+ * banco più veloce letto dall'OTP di questo die dura ~18 s, e un BUSY che non
+ * sale fa uscire l'attesa del driver in ~1 ms. Con un valore così corto il vetro
+ * mostra ancora la schermata precedente, e una domanda su di lei registrerebbe
+ * un esito falso.
+ */
+static const int32_t DRIVER_REFRESH_MIN_MS = 5000;
+
+/**
  * Gancio di avanzamento passato al driver: nella fase driver il refresh parte
  * da dentro la libreria, quindi è da qui che il gate deve scattare. Fa
  * esattamente quello che runRefresh() fa per i frame a SPI nativa, e per la
@@ -80,6 +96,7 @@ static void gateDaDriver(void* /*ctx*/, const char* motivo)
 {
   Serial.printf("\n  il driver sta per lanciare un %s\n", motivo ? motivo : "refresh");
   chiudiFrame(etichettaPrenotata());
+  driverGateMs = millis();
 }
 
 /**
@@ -139,15 +156,23 @@ static GxEPD2_SOLUM_DRIVER_CLASS& driver(bool withSecondCs)
  *
  * Il clock è il default del driver, non quello della diagnostica: qui si
  * verifica il driver com'è configurato. `mode` è il modello di indirizzamento, e
- * `domanda` quella che il gate pone sul frame: D_DIPINTO dal menu, D_META nella
- * procedura guidata, dove la risposta decide il passo successivo.
+ * `domanda` quella che il gate pone sul frame: quale metà ha dipinto, D_META,
+ * sia dal menu sia nella procedura guidata, dove la risposta decide il passo
+ * successivo. Ritorna 0 se il refresh non è stato eseguito.
  */
 static uint8_t runDriverPass(GxEPD2_SOLUM_DRIVER_CLASS::AddressingMode mode,
-                             Domanda domanda = D_DIPINTO)
+                             Domanda domanda = D_META)
 {
   const bool cascade = (mode == GxEPD2_SOLUM_DRIVER_CLASS::ADDRESSING_CASCADE);
-  // in cascade lo slave sta sul CS del master: il secondo connettore non si pilota
-  const bool withSecondCs = cfg.secondFfc && !cascade;
+  /**
+   * In cascade lo slave sta sul CS del master: il secondo connettore non si
+   * pilota. Con i due CS lo si pilota solo a ponte dichiarato, perchè il refresh
+   * del driver è un 0x22 = 0xF7 e in sola logica i regolatori della coda corta
+   * non hanno condensatori.
+   */
+  const bool withSecondCs = cfg.secondFfc && !cascade && secondoControllerAlimentabile();
+  if (cfg.secondFfc && !cascade && !withSecondCs)
+    logLine("secondo CS non pilotato: il cablaggio dichiarato non è un ponte (tasto t, stato 3 o 4)");
   static char etichetta[48];
   snprintf(etichetta, sizeof(etichetta), "fase driver: ADDRESSING_%s",
            cascade ? "CASCADE" : "DUAL_CS");
@@ -216,16 +241,6 @@ static uint8_t runDriverPass(GxEPD2_SOLUM_DRIVER_CLASS::AddressingMode mode,
   drv.writeImage(TILE, 0, H - 64, 64, 64, false, false, true);       // angolo basso sx
   drv.writeImage(TILE, W - 64, H - 64, 64, 64, false, false, true);  // angolo basso dx
   drv.writeImage(TILE, W / 2 - 32, SPLIT - 32, 64, 64, false, false, true); // giunzione
-  /**
-   * Barra accent lungo il bordo basso della banda master (H - 96 con 32 px di
-   * margine dal vetro): è l'unico elemento del frame che passa dal piano 0x26 del
-   * driver, e senza di lei la fase driver non proverebbe mai il canale accent.
-   * writeImageRed vuole la convenzione bit = 1 dove il pixel NON appartiene al
-   * canale, quindi la barra è un blocco di zeri: il driver applica l'inversione.
-   */
-  static const uint8_t ACCENT_BAR[64 * 8] PROGMEM = { 0 };
-  for (int16_t x = 0; x < W; x += 64)
-    drv.writeImageRed(ACCENT_BAR, x, H - 96, 64, 64, true);
 
   /**
    * Il riquadro col numero passa dal driver come tutto il resto del frame, ed è
@@ -239,17 +254,50 @@ static uint8_t runDriverPass(GxEPD2_SOLUM_DRIVER_CLASS::AddressingMode mode,
     drv.writeImage(badgeBuf, (int16_t)(W - bw - 8), (int16_t)(SPLIT + 8), bw, bh);
 
   /**
+   * Barra accent lungo il bordo basso della banda master (H - 96 con 32 px di
+   * margine dal vetro): è l'unico elemento del frame che passa dal piano 0x26 del
+   * driver, e senza di lei la fase driver non proverebbe mai il canale accent.
+   * writeImageRed vuole la convenzione bit = 1 dove il pixel NON appartiene al
+   * canale, quindi la barra è un blocco di zeri: il driver applica l'inversione.
+   * Va scritta dopo ogni writeImage a un piano: quello del driver azzera il piano
+   * 0x26 se writeImageRed lo ha segnato come sporco, e cancellerebbe la barra.
+   * Si ferma 64 px prima di ogni bordo: le righe H - 64..H - 33 sono la metà alta
+   * dei tile degli angoli bassi, con la tacca che dice la specchiatura, e il
+   * rosso la coprirebbe.
+   */
+  static const uint8_t ACCENT_BAR[64 * 8] PROGMEM = { 0 };
+  for (int16_t x = 64; x + 64 <= W - 64; x += 64)
+    drv.writeImageRed(ACCENT_BAR, x, H - 96, 64, 64, true);
+
+  /**
    * Il gate lo fa il driver, dal gancio installato alla costruzione: il refresh
    * parte da dentro refresh(), quindi da qui non ci sarebbe modo di fermarsi fra
    * RAM scritta e vetro ridipinto. Vedi gateDaDriver().
    */
+  driverGateMs = 0;
   const uint32_t t0 = millis();
   drv.refresh(false);
-  driverTilesMs = (int32_t)(millis() - t0);
+  const uint32_t tFine = millis();
+  driverTilesMs = (int32_t)(tFine - (driverGateMs ? driverGateMs : t0));
+
+  if (driverTilesMs < DRIVER_REFRESH_MIN_MS)
+  {
+    annullaPrenotazione();
+    logLine("refresh in %ld ms: il controller non ha eseguito il refresh, sul vetro resta la schermata precedente",
+            (long)driverTilesMs);
+    logLine("nessuna domanda su questo frame: controlla la coda nel connettore e rilancia la sonda 4");
+    drv.hibernate();
+    return 0;
+  }
   attivaFramePrenotato();
   durataFrame(driverTilesMs);
   numeroRiquadro = numeroSulVetro;
-  logLine("refresh in %ld ms", (long)driverTilesMs);
+  // stringhe costanti: il registro tiene il puntatore, e `etichetta` è riusata dalla passata dopo
+  measure(cascade ? "FASE DRIVER ADDRESSING_CASCADE" : "FASE DRIVER ADDRESSING_DUAL_CS",
+          0xF7, driverTilesMs);
+  // un refresh pieno del driver a temperatura ambiente vale come riferimento di durata, se manca
+  if (refreshMs <= 0)
+    refreshMs = driverTilesMs;
 
   drv.hibernate();
   logLine("driver in hibernate");

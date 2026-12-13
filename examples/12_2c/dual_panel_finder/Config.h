@@ -108,12 +108,13 @@ enum SondaBit : uint32_t
   S_DRIVER     = 1UL << 15,   // fase driver
   S_IMPRONTA   = 1UL << 16,   // impronta elettrica della coda, e confronto
   S_TREFILI    = 1UL << 17,   // SPI a 3 fili, inconcludente con BS1 a GND
-  S_RESET      = 1UL << 18,   // reset a ritentativi
+  S_RESET      = 1UL << 18,   // reset a durate crescenti
   S_DIE        = 1UL << 19,   // identità del die: MUX e finestra fuori specifica
   S_TB         = 1UL << 20,   // TB = 1, reverse scan gate in hardware
   S_ENTRY      = 1UL << 21,   // specchiatura via entry mode 0x11
   S_SEQ22      = 1UL << 22,   // bitmask degli stadi di 0x22
-  S_TUTTE      = 0x007FFFFFUL,
+  S_LETTURA    = 1UL << 23,   // registri e waveform dell'OTP letti da SDA
+  S_TUTTE      = 0x00FFFFFFUL,
 };
 
 /**
@@ -272,14 +273,28 @@ static const Config CFG_DEFAULT =
 static Config cfg = CFG_DEFAULT;
 
 /**
+ * Vero se il cablaggio dichiarato è uno dei due ponti (cascade o due CS), cioè
+ * l'unico stato in cui il secondo controller ha i rail ad alta tensione con i
+ * condensatori e può ricevere un 0x22 con bit analogici. Con un cablaggio non
+ * dichiarato vale falso: dichiarare la coda è un tasto, un regolatore senza
+ * condensatori non si ripara. Lo usano logicOnly() e la fase driver
+ * (runDriverPass() in ProbesDriver.h).
+ */
+static inline bool secondoControllerAlimentabile()
+{
+  return (cfg.wiring == WIRING_CASCADE) || (cfg.wiring == WIRING_DUAL_CS);
+}
+
+/**
  * Modo "sola logica": vale quando le primitive parlano al secondo connettore e il
- * cablaggio dichiarato è la coda corta con la sola logica. Con i rail ad alta
- * tensione non ponticellati i regolatori dello slave non hanno condensatori, quindi
- * niente 0x22 con bit analogici seguito da 0x20: restano SWRESET, 0x34 e 0x47/0x46.
+ * cablaggio dichiarato non è un ponte, quindi anche con il cablaggio non
+ * dichiarato. Con i rail ad alta tensione non ponticellati i regolatori dello
+ * slave non hanno condensatori, quindi niente 0x22 con bit analogici seguito da
+ * 0x20: restano SWRESET, 0x34, 0x47/0x46 e i load dall'OTP (0xB1, 0x91).
  */
 static inline bool logicOnly()
 {
-  return (cfg.wiring == WIRING_SECOND_LOGIC) && (cfg.busTarget == TARGET_SECOND);
+  return (cfg.busTarget == TARGET_SECOND) && !secondoControllerAlimentabile();
 }
 
 /**
@@ -289,12 +304,29 @@ static inline bool logicOnly()
  * leva del test che può fare un danno permanente. Ritorna false se ha corretto
  * qualcosa, così il chiamante lo mette nel log.
  */
+/**
+ * VSH1/VSH2 in volt dal codice di 0x04, -1 per un codice che la tabella non
+ * definisce. La codifica non è monotona (A[7] = 0: 0x23..0x4B, 9..17 V a passi
+ * di 0,2; A[7] = 1: 0x8E..0xCE, 2,4..8,8 V a passi di 0,1), quindi un confronto
+ * fra codici non dice quale tensione sia più alta: la guardia ragiona in volt.
+ * Stessa decodifica di Wf::vshVolts() in ProbesLettura.h.
+ */
+static float vshCodiceVolt(uint8_t code)
+{
+  if (code >= 0x23 && code <= 0x4B) return 9.0f + 0.2f * (float)(code - 0x23);
+  if (code >= 0x8E && code <= 0xCE) return 2.4f + 0.1f * (float)(code - 0x8E);
+  return -1.0f;
+}
+
 static bool waveformGuard()
 {
   bool ok = true;
-  if (cfg.lutVsh1 > VSH1_POR) { cfg.lutVsh1 = VSH1_POR; ok = false; }
-  if (cfg.lutVsh2 > VSH2_POR) { cfg.lutVsh2 = VSH2_POR; ok = false; }
-  if (cfg.lutVsl  > VSL_POR)  { cfg.lutVsl  = VSL_POR;  ok = false; }
+  const float v1 = vshCodiceVolt(cfg.lutVsh1);
+  const float v2 = vshCodiceVolt(cfg.lutVsh2);
+  if (v1 < 0.0f || v1 > vshCodiceVolt(VSH1_POR) + 0.01f) { cfg.lutVsh1 = VSH1_POR; ok = false; }
+  if (v2 < 0.0f || v2 > vshCodiceVolt(VSH2_POR) + 0.01f) { cfg.lutVsh2 = VSH2_POR; ok = false; }
+  // VSL è monotona: codice più alto, tensione più negativa (0x1A = -9 V, 0x32 = -15 V)
+  if (cfg.lutVsl > VSL_POR || cfg.lutVsl < 0x1A) { cfg.lutVsl = VSL_POR; ok = false; }
   return ok;
 }
 
@@ -512,7 +544,8 @@ static long chiediNumero(const char* domanda, long minimo, long massimo,
 // ---------------------------------------------------------------------
 // Segnali condivisi. La board usa i pin HSPI con SCK e MOSI scambiati, da cui
 // il remap obbligatorio in hspi.begin(). MISO è un dummy: il FPC del
-// connettore non ha SDO.
+// connettore non ha SDO, e le letture escono dal pin SDA del controller, cioè
+// da MOSI = GPIO14 messo in ingresso (readRaw() in Controller.h).
 static const int PIN_DC   = 27;
 static const int PIN_RST  = 26;
 static const int PIN_SCK  = 13;
@@ -619,6 +652,13 @@ static const int BUSY_ACTIVE = HIGH;
  */
 static const int32_t BUSY_NEVER_ROSE  = -1;
 static const int32_t BUSY_STILL_HIGH  = -3;
+
+/**
+ * Misura non eseguita di proposito, per esempio i comandi analogici saltati in
+ * sola logica: non dice niente del controller, al contrario dei due esiti sopra.
+ * Il -2 è REFRESH_NON_ESEGUITO di Report.h.
+ */
+static const int32_t BUSY_NON_MISURATO = -4;
 
 /** Finestra in cui il BUSY deve salire dopo un comando, prima di dichiararlo muto. */
 static const uint32_t BUSY_RISE_WINDOW_MS = 20;
